@@ -1,0 +1,15 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+.DS_Store
+
+# Local machine configuration
+windows_config.json
+
+# Runtime inbox/cache data received from Windows or generated during QQ sending
+inbox/tasks/*.json
+inbox/videos/*
+inbox/send_packages/*.json
+inbox/send_packages/staging/

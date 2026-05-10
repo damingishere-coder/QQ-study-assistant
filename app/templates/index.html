@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>QQ 学习资料自动分发助手 - Mac 发送服务</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <main class="page">
+      <section class="hero">
+        <div>
+          <p class="eyebrow">Mac 发送服务</p>
+          <h1>今日客户资料包发送台</h1>
+          <p class="intro">
+            默认从 Windows 局域网 API 拉取今日客户资料包，一个客户一张卡片。
+          </p>
+        </div>
+        <div class="hero-actions">
+          <a class="secondary-link" href="/api/health" target="_blank" rel="noreferrer">Mac 健康检查</a>
+          <a class="secondary-link" href="/api/today-send-packages" target="_blank" rel="noreferrer">查看资料包 JSON</a>
+        </div>
+      </section>
+
+      <section class="windows-panel">
+        <div class="panel-title-row">
+          <div>
+            <p class="eyebrow">Windows 后台</p>
+            <h2>连接配置</h2>
+          </div>
+          <span class="status status-待发送" id="windows-status">未检查</span>
+        </div>
+
+        <div class="config-label-row">
+          <label class="field-label" for="windows-base-url">Windows 后台地址</label>
+          <label class="field-label" for="package-date">资料日期</label>
+        </div>
+        <div class="config-row">
+          <input id="windows-base-url" class="url-input" value="{{ windows_base_url }}" />
+          <input id="package-date" class="date-input" type="date" value="{{ selected_package_date }}" />
+          <button type="button" onclick="saveWindowsConfig()">保存地址</button>
+          <button type="button" onclick="checkWindowsHealth()">检查连接</button>
+          <button type="button" class="success" onclick="refreshTodayPackages()">刷新今日名单</button>
+        </div>
+
+        <dl class="endpoint-list">
+          <div>
+            <dt>健康检查</dt>
+            <dd class="mono" id="health-url">{{ windows_health_url }}</dd>
+          </div>
+          <div>
+            <dt>今日客户资料包</dt>
+            <dd class="mono" id="today-url">{{ today_packages_url }}</dd>
+          </div>
+          <div>
+            <dt>默认回写</dt>
+            <dd class="mono" id="callback-url">{{ default_callback_url }}</dd>
+          </div>
+        </dl>
+
+        {% if last_refresh_error %}
+          <div class="error-banner" id="refresh-error">
+            {{ last_refresh_error }}
+          </div>
+        {% else %}
+          <div class="error-banner hidden" id="refresh-error"></div>
+        {% endif %}
+
+        <p class="footnote">
+          最近刷新：{{ last_fetched_at or '尚未刷新' }}{% if package_date %}，资料日期：{{ package_date }}{% endif %}
+        </p>
+      </section>
+
+      <section class="notice">
+        <strong>人工确认流程：</strong>
+        核对客户、QQ 号、话术和全部视频 → 点击“自动发送这个客户资料包” → 系统先按资料包 QQ 号搜索并确认客户 → 通过 QQ 文件选择器添加全部视频并识别确认数量 → 只有目标客户和全部视频都确认后才发送视频、发送话术并回写 Windows。
+        如果 QQ 视频确认失败，不会发送话术，也不会回写 Windows；如果仅回写失败，只能“重试回写”，不会重复发送 QQ。
+      </section>
+
+      <section class="package-list">
+        {% if packages %}
+          {% for package in packages %}
+            <article class="package-card" data-package-id="{{ package.package_id }}">
+              <header class="package-header">
+                <div>
+                  <p class="task-id">资料包 #{{ package.package_id }}</p>
+                  <h2>
+                    {{ package.customer_name or '未命名客户' }}
+                    <span class="muted">QQ: <span id="qq-{{ package.package_id }}">{{ package.qq_number or '-' }}</span></span>
+                  </h2>
+                </div>
+                <span class="status status-{{ package.local_status | replace(' ', '-') }}">{{ package.local_status }}</span>
+              </header>
+
+              <dl class="package-meta">
+                <div>
+                  <dt>视频数量</dt>
+                  <dd>{{ package.video_count }} 个</dd>
+                </div>
+                <div>
+                  <dt>批次/来源</dt>
+                  <dd>{{ package.video_sources_text }}</dd>
+                </div>
+                <div>
+                  <dt>客户 ID</dt>
+                  <dd>{{ package.customer_id or '-' }}</dd>
+                </div>
+                <div>
+                  <dt>回写地址</dt>
+                  <dd class="mono">{{ package.windows_callback_url or default_callback_url }}</dd>
+                </div>
+                <div>
+                  <dt>QQ 发送状态</dt>
+                  <dd>{{ package.qq_send_status or '未发送' }}</dd>
+                </div>
+                <div>
+                  <dt>目标 QQ 校验</dt>
+                  <dd>
+                    {% if package.qq_target_confirmed %}
+                      已确认 {{ package.target_qq_number or package.qq_number }}
+                    {% else %}
+                      发送前自动校验
+                    {% endif %}
+                  </dd>
+                </div>
+                <div>
+                  <dt>视频确认</dt>
+                  <dd>
+                    {% if package.qq_expected_file_count %}
+                      {{ package.qq_confirmed_file_count or 0 }} / {{ package.qq_expected_file_count }}
+                    {% else %}
+                      未确认
+                    {% endif %}
+                  </dd>
+                </div>
+                <div>
+                  <dt>回写状态</dt>
+                  <dd>{{ package.callback_status or '未回写' }}</dd>
+                </div>
+                <div>
+                  <dt>最后发送</dt>
+                  <dd>{{ package.last_sent_at or '-' }}</dd>
+                </div>
+              </dl>
+
+              {% if package.last_callback_error %}
+                <div class="warning-banner">
+                  {% if package.can_retry_callback %}
+                    <strong>QQ 可能已经发送成功，但 Windows 回写失败。</strong>
+                    <span>目标 QQ 和视频数量都已确认，可以只重试回写，不会重复发送 QQ。</span>
+                  {% else %}
+                    <strong>这是一条旧版或不完整发送记录，不能直接重试回写。</strong>
+                    <span>请重新点击“自动发送这个客户资料包”，系统会先按资料包 QQ 号确认客户，避免误标完成。</span>
+                  {% endif %}
+                  <span class="mono">{{ package.last_callback_error }}</span>
+                </div>
+              {% endif %}
+              {% if package.qq_send_error and not package.last_callback_error %}
+                <div class="error-banner">
+                  <strong>QQ 自动发送失败，未回写 Windows。</strong>
+                  <span class="mono">{{ package.qq_send_error }}</span>
+                </div>
+              {% endif %}
+
+              <div class="message-box">
+                <div class="message-title">发送话术</div>
+                <textarea id="message-{{ package.package_id }}" rows="4">{{ package.final_message_text or package.message_text }}</textarea>
+              </div>
+
+              <div class="video-list">
+                <div class="video-list-title">今日全部视频</div>
+                {% if package.videos %}
+                  {% for video in package.videos %}
+                    <div class="video-row">
+                      <div class="video-index">{{ loop.index }}</div>
+                      <div class="video-content">
+                        <div class="video-title">{{ video.video_title or video.file_name or '未命名视频' }}</div>
+                        <div class="video-source">{{ video.video_library_source or '未提供来源批次' }}</div>
+                        <div class="mono video-path">{{ video.display_video_path or video.source_file_path or '-' }}</div>
+                      </div>
+                    </div>
+                  {% endfor %}
+                {% else %}
+                  <div class="empty-inline">这个客户资料包里没有视频，请回 Windows 重新生成今日资料。</div>
+                {% endif %}
+              </div>
+
+              <div class="actions">
+                <button type="button" onclick='copyQQ({{ package.package_id | tojson }})'>复制 QQ 号</button>
+                <button type="button" onclick='copyMessage({{ package.package_id | tojson }})'>复制话术</button>
+                {% if package.can_retry_callback %}
+                  <button type="button" class="warning" onclick='retryCallback({{ package.package_id | tojson }})'>重试回写</button>
+                {% elif package.local_status == '已发送' %}
+                  <button type="button" class="sent" disabled>已发送</button>
+                {% else %}
+                  <button type="button" class="success" onclick='sendPackage({{ package.package_id | tojson }})'>自动发送这个客户资料包</button>
+                {% endif %}
+              </div>
+            </article>
+          {% endfor %}
+        {% else %}
+          <section class="empty-state{% if last_refresh_error %} empty-state-error{% endif %}">
+            {% if last_refresh_error %}
+              <h2>今日名单刷新失败</h2>
+              <p>Mac 现在连不上 Windows 后台，所以还没有拿到今日客户资料包。</p>
+              <p class="empty-detail">{{ last_refresh_error }}</p>
+            {% else %}
+              <h2>今天没有待发送客户资料包</h2>
+              <p>点击“刷新今日名单”从 Windows 后台重新拉取。如果 Windows 后台未启动，页面会显示具体连接错误。</p>
+            {% endif %}
+          </section>
+        {% endif %}
+      </section>
+    </main>
+
+    <script>
+      function windowsBaseUrl() {
+        return document.getElementById("windows-base-url").value.trim();
+      }
+
+      function packageDate() {
+        return document.getElementById("package-date").value.trim();
+      }
+
+      function setWindowsStatus(text, className) {
+        const status = document.getElementById("windows-status");
+        status.textContent = text;
+        status.className = `status ${className}`;
+      }
+
+      function showRefreshError(message) {
+        const errorBox = document.getElementById("refresh-error");
+        errorBox.textContent = message;
+        errorBox.classList.remove("hidden");
+      }
+
+      function clearRefreshError() {
+        const errorBox = document.getElementById("refresh-error");
+        errorBox.textContent = "";
+        errorBox.classList.add("hidden");
+      }
+
+      function updateEndpointPreview(baseUrl) {
+        const normalized = baseUrl.replace(/\/+$/, "");
+        document.getElementById("health-url").textContent = `${normalized}/api/health`;
+        document.getElementById("today-url").textContent = `${normalized}/api/today-send-packages`;
+        document.getElementById("callback-url").textContent = `${normalized}/api/send-package-result`;
+      }
+
+      async function copyText(text, successMessage) {
+        try {
+          if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+          } else {
+            const textarea = document.createElement("textarea");
+            textarea.value = text;
+            document.body.appendChild(textarea);
+            textarea.select();
+            document.execCommand("copy");
+            document.body.removeChild(textarea);
+          }
+          alert(successMessage);
+        } catch (error) {
+          alert(`复制失败：${error}`);
+        }
+      }
+
+      function formatErrorDetail(detail) {
+        if (Array.isArray(detail)) {
+          return detail
+            .map((item) => {
+              if (item && typeof item === "object") {
+                const location = Array.isArray(item.loc) ? item.loc.join(".") : "";
+                const message = item.msg || JSON.stringify(item);
+                return location ? `${location}: ${message}` : message;
+              }
+              return String(item);
+            })
+            .join("\n");
+        }
+
+        if (detail && typeof detail === "object") {
+          return detail.message || detail.error || JSON.stringify(detail, null, 2);
+        }
+
+        return detail ? String(detail) : "";
+      }
+
+      async function requestJson(url, options = {}) {
+        const response = await fetch(url, options);
+        let data = {};
+        try {
+          data = await response.json();
+        } catch (error) {
+          data = { detail: `响应不是 JSON：${error}` };
+        }
+        if (!response.ok) {
+          const message = formatErrorDetail(data.detail || data.error || data.message);
+          throw new Error(message || `请求失败，HTTP ${response.status}`);
+        }
+        return data;
+      }
+
+      async function saveWindowsConfig() {
+        const baseUrl = windowsBaseUrl();
+        try {
+          const data = await requestJson("/api/windows/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ windows_base_url: baseUrl }),
+          });
+          updateEndpointPreview(data.windows_base_url);
+          clearRefreshError();
+          alert(data.message);
+        } catch (error) {
+          showRefreshError(`保存 Windows 地址失败：${error.message}`);
+        }
+      }
+
+      async function checkWindowsHealth() {
+        const baseUrl = encodeURIComponent(windowsBaseUrl());
+        setWindowsStatus("检查中", "status-待发送");
+        try {
+          const data = await requestJson(`/api/windows/health?windows_base_url=${baseUrl}`);
+          updateEndpointPreview(data.windows_base_url);
+          clearRefreshError();
+          setWindowsStatus("已连接", "status-已发送");
+          alert(data.message);
+        } catch (error) {
+          setWindowsStatus("连接失败", "status-失败");
+          showRefreshError(error.message);
+          alert(error.message);
+        }
+      }
+
+      async function refreshTodayPackages() {
+        const baseUrl = encodeURIComponent(windowsBaseUrl());
+        const selectedDate = packageDate();
+        const dateQuery = selectedDate ? `&date=${encodeURIComponent(selectedDate)}` : "";
+        setWindowsStatus("刷新中", "status-待发送");
+        try {
+          await requestJson(`/api/today-send-packages/refresh?windows_base_url=${baseUrl}${dateQuery}`);
+          clearRefreshError();
+          setWindowsStatus("已刷新", "status-已发送");
+          window.location.reload();
+        } catch (error) {
+          setWindowsStatus("刷新失败", "status-失败");
+          showRefreshError(error.message);
+          alert(error.message);
+        }
+      }
+
+      async function copyQQ(packageId) {
+        const text = document.getElementById(`qq-${packageId}`).innerText.trim();
+        await copyText(text, `资料包 ${packageId} 的 QQ 号已复制到剪贴板。`);
+      }
+
+      async function copyMessage(packageId) {
+        const text = document.getElementById(`message-${packageId}`).value.trim();
+        await copyText(text, `资料包 ${packageId} 的话术已复制到剪贴板。`);
+      }
+
+      async function sendPackage(packageId) {
+        const qqText = document.getElementById(`qq-${packageId}`).innerText.trim();
+        const confirmed = window.confirm(`确认要全自动发送这个客户的完整资料包吗？\n\n系统会先在 QQ 搜索并确认客户 QQ：${qqText}\n确认目标客户后才会添加全部视频、点击 QQ 发送并发送话术；任一步失败都不会回写 Windows。`);
+        if (!confirmed) {
+          return;
+        }
+
+        const finalMessage = document.getElementById(`message-${packageId}`).value.trim();
+        try {
+          const encodedPackageId = encodeURIComponent(packageId);
+          const data = await requestJson(`/api/send-packages/${encodedPackageId}/send-qq`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              confirm: true,
+              note: "Mac 全自动发送成功",
+              final_message_text: finalMessage,
+            }),
+          });
+          alert(data.message);
+          window.location.reload();
+        } catch (error) {
+          alert(error.message);
+          window.location.reload();
+        }
+      }
+
+      async function retryCallback(packageId) {
+        const confirmed = window.confirm("只重试回写 Windows，不会再次发送 QQ。确认继续吗？");
+        if (!confirmed) {
+          return;
+        }
+
+        try {
+          const encodedPackageId = encodeURIComponent(packageId);
+          const data = await requestJson(`/api/send-packages/${encodedPackageId}/retry-callback`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              note: "Mac 重试回写已发送结果",
+              final_message_text: document.getElementById(`message-${packageId}`).value.trim(),
+            }),
+          });
+          alert(data.message);
+          window.location.reload();
+        } catch (error) {
+          alert(error.message);
+          window.location.reload();
+        }
+      }
+
+      document.getElementById("windows-base-url").addEventListener("input", (event) => {
+        updateEndpointPreview(event.target.value);
+      });
+    </script>
+  </body>
+</html>
