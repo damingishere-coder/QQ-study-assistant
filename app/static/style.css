@@ -436,6 +436,11 @@ h1 {
   word-break: break-all;
 }
 
+.danger-text {
+  color: var(--danger);
+  font-weight: 800;
+}
+
 .empty-inline {
   padding: 14px;
   border-radius: 12px;

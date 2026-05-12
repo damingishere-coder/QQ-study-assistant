@@ -154,6 +154,14 @@ def _normalize_package(package_data: dict[str, Any], package_date: str | None = 
         confirmed_count = int(normalized.get("qq_confirmed_file_count") or 0)
     except (TypeError, ValueError):
         confirmed_count = 0
+    normalized["qq_confirmed_file_count"] = confirmed_count
+    try:
+        expected_count = int(normalized.get("qq_expected_file_count") or 0)
+    except (TypeError, ValueError):
+        expected_count = 0
+    normalized["qq_expected_file_count"] = expected_count
+    normalized["qq_video_confirmation_incomplete"] = bool(expected_count > 0 and confirmed_count != expected_count)
+    normalized["qq_only_one_video_confirmed"] = bool(normalized["video_count"] > 1 and confirmed_count == 1)
     normalized["can_retry_callback"] = bool(
         normalized.get("last_callback_error")
         and normalized.get("qq_auto_send_version")
@@ -208,9 +216,13 @@ def _merge_local_package_state(new_package: dict[str, Any], old_package: dict[st
         "qq_target_confirmed",
         "qq_target_customer_name",
         "qq_target_confirmation_text",
+        "qq_target_confirmation_source",
         "qq_auto_send_version",
         "qq_expected_file_count",
         "qq_confirmed_file_count",
+        "qq_staging_dir",
+        "qq_staging_file_count",
+        "qq_staging_files",
     ]
     for key in state_keys:
         if old_package.get(key):

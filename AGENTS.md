@@ -1,6 +1,6 @@
 # Codex 接手说明
 
-更新日期：2026-05-11
+更新日期：2026-05-12
 
 ## 先读这个
 
@@ -43,7 +43,7 @@ cd /Users/hyunl/QQStudyAssistantMac
 ./.venv/bin/python -m pytest -q
 ```
 
-当前已知结果：`7 passed`。
+当前已知结果：`20 passed`。
 
 ## 不要提交这些内容
 
@@ -55,6 +55,7 @@ cd /Users/hyunl/QQStudyAssistantMac
 - `inbox/tasks/*.json`
 - `inbox/videos/*`
 - `inbox/send_packages/*.json`
+- `inbox/send_packages/*.log`
 - `inbox/send_packages/staging/`
 
 这些是本机环境、运行缓存、真实任务或视频数据。
@@ -64,6 +65,8 @@ cd /Users/hyunl/QQStudyAssistantMac
 - QQ 自动化会真实点击和发送，不要在用户未要求时主动触发真实发送。
 - 修改发送流程后，先跑单元测试，再让用户决定是否做真实 QQ 联调。
 - 不能在目标 QQ 未确认、视频数量未完整确认时回写 Windows 为已发送。
+- 多视频资料包如果 QQ 只确认到 1 个视频，必须停止发送话术和回写。
+- QQ 号确认不能只信任输入值，必须从 QQ 搜索结果和当前会话标题得到确认信息。
 - 回写失败时要保留本地状态，避免重复发送。
 - 只有新版多视频自动发送记录里目标 QQ 和视频数量都确认完整时，才允许只重试回写。
 

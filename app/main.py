@@ -442,6 +442,14 @@ def prepare_task_qq(task_id: int, payload: QQPreparePayload) -> dict[str, Any]:
     task_data["resolved_video_path"] = prepared["resolved_video_path"]
     task_data["target_qq_number"] = prepared["target_qq_number"]
     task_data["sender_qq_number"] = prepared["sender_qq_number"]
+    task_data["qq_target_confirmed"] = prepared.get("qq_target_confirmed")
+    task_data["qq_target_customer_name"] = prepared.get("qq_target_customer_name") or task_data.get("customer_name") or ""
+    task_data["qq_target_confirmation_text"] = prepared.get("qq_target_confirmation_text") or ""
+    task_data["qq_target_confirmation_source"] = prepared.get("qq_target_confirmation_source") or ""
+    task_data["qq_expected_file_count"] = prepared.get("qq_expected_file_count") or 1
+    task_data["qq_confirmed_file_count"] = prepared.get("qq_confirmed_file_count") or 0
+    task_data["qq_staging_dir"] = prepared.get("qq_staging_dir") or ""
+    task_data["qq_staging_file_count"] = prepared.get("qq_staging_file_count") or 0
     task_data["qq_prepare_status"] = "已准备"
     task_data["qq_prepared_at"] = datetime.now(timezone.utc).isoformat()
     save_task(task_id, task_data)
@@ -463,6 +471,18 @@ def send_task_qq(task_id: int, payload: QQSendPayload) -> JSONResponse:
         task_data = load_task(task_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    if not task_data.get("qq_target_confirmed"):
+        raise HTTPException(status_code=400, detail="任务尚未完成 QQ 目标确认，请先点击准备 QQ。")
+    if _digits_only(task_data.get("target_qq_number")) != _digits_only(task_data.get("qq_number")):
+        raise HTTPException(status_code=400, detail="任务记录的目标 QQ 与任务 QQ 不一致，已停止发送和回写。")
+    expected_count = _safe_int(task_data.get("qq_expected_file_count")) or 1
+    confirmed_count = _safe_int(task_data.get("qq_confirmed_file_count")) or 0
+    if expected_count <= 0 or confirmed_count != expected_count:
+        raise HTTPException(
+            status_code=400,
+            detail=f"任务视频数量未完整确认：应发送 {expected_count} 个，记录为 {confirmed_count} 个，已停止发送和回写。",
+        )
 
     try:
         send_prepared_message()
@@ -501,6 +521,19 @@ def prepare_package_qq(package_id: str, payload: QQPreparePayload) -> dict[str, 
     package_data["resolved_videos"] = prepared["resolved_videos"]
     package_data["target_qq_number"] = prepared["target_qq_number"]
     package_data["sender_qq_number"] = prepared["sender_qq_number"]
+    package_data["qq_target_confirmed"] = prepared.get("qq_target_confirmed")
+    package_data["qq_target_customer_name"] = prepared.get("qq_target_customer_name") or package_data.get("customer_name") or ""
+    package_data["qq_target_confirmation_text"] = prepared.get("qq_target_confirmation_text") or ""
+    package_data["qq_target_confirmation_source"] = prepared.get("qq_target_confirmation_source") or ""
+    package_data["qq_expected_file_count"] = prepared.get("qq_expected_file_count") or len(package_data.get("videos") or [])
+    package_data["qq_confirmed_file_count"] = prepared.get("qq_confirmed_file_count") or 0
+    package_data["qq_staging_dir"] = prepared.get("qq_staging_dir") or ""
+    package_data["qq_staging_file_count"] = prepared.get("qq_staging_file_count") or 0
+    package_data["qq_staging_files"] = [
+        video.get("qq_staging_path")
+        for video in prepared.get("resolved_videos", [])
+        if isinstance(video, dict) and video.get("qq_staging_path")
+    ]
     package_data["qq_prepare_status"] = "已准备"
     package_data["qq_prepared_at"] = _now_iso()
     save_today_package(package_id, package_data)
@@ -573,11 +606,29 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
     try:
         sent_result = prepare_and_send_qq_package(package_data, payload.final_message_text)
     except QQAutomationError as exc:
+        error_details = getattr(exc, "details", {})
         package_data["qq_send_error"] = str(exc)
         package_data["qq_send_attempt_at"] = sent_at
         package_data["qq_send_status"] = "发送失败"
-        package_data["qq_expected_file_count"] = len(package_data.get("videos") or [])
-        package_data["qq_confirmed_file_count"] = _safe_int(package_data.get("qq_confirmed_file_count")) or 0
+        package_data["qq_expected_file_count"] = (
+            _safe_int(error_details.get("expected_file_count"))
+            or len(package_data.get("videos") or [])
+        )
+        package_data["qq_confirmed_file_count"] = (
+            _safe_int(error_details.get("confirmed_file_count"))
+            if error_details.get("confirmed_file_count") is not None
+            else (_safe_int(package_data.get("qq_confirmed_file_count")) or 0)
+        )
+        if error_details.get("qq_staging_dir"):
+            package_data["qq_staging_dir"] = error_details.get("qq_staging_dir")
+        if error_details.get("qq_staging_file_count") is not None:
+            package_data["qq_staging_file_count"] = error_details.get("qq_staging_file_count")
+        if error_details.get("qq_staging_files"):
+            package_data["qq_staging_files"] = error_details.get("qq_staging_files")
+        if error_details.get("target_qq_number"):
+            package_data["target_qq_number"] = error_details.get("target_qq_number")
+        if error_details.get("confirmation_text"):
+            package_data["qq_target_confirmation_text"] = error_details.get("confirmation_text")
         package_data["final_message_text"] = payload.final_message_text
         save_today_package(package_id, package_data)
         raise HTTPException(status_code=400, detail=f"QQ 自动发送失败，未回写 Windows: {exc}") from exc
@@ -600,9 +651,17 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
     package_data["qq_target_confirmed"] = bool(sent_result.get("qq_target_confirmed"))
     package_data["qq_target_customer_name"] = sent_result.get("qq_target_customer_name") or package_data.get("customer_name") or ""
     package_data["qq_target_confirmation_text"] = sent_result.get("qq_target_confirmation_text") or ""
+    package_data["qq_target_confirmation_source"] = sent_result.get("qq_target_confirmation_source") or ""
     package_data["qq_auto_send_version"] = PACKAGE_QQ_AUTO_SEND_VERSION
     package_data["qq_expected_file_count"] = sent_result.get("qq_expected_file_count") or len(package_data.get("videos") or [])
     package_data["qq_confirmed_file_count"] = sent_result.get("qq_confirmed_file_count") or 0
+    package_data["qq_staging_dir"] = sent_result.get("qq_staging_dir") or ""
+    package_data["qq_staging_file_count"] = sent_result.get("qq_staging_file_count") or 0
+    package_data["qq_staging_files"] = [
+        video.get("qq_staging_path")
+        for video in sent_result.get("resolved_videos", [])
+        if isinstance(video, dict) and video.get("qq_staging_path")
+    ]
     package_data["qq_send_error"] = ""
     save_today_package(package_id, package_data)
 

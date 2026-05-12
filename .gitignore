@@ -12,4 +12,5 @@ windows_config.json
 inbox/tasks/*.json
 inbox/videos/*
 inbox/send_packages/*.json
+inbox/send_packages/*.log
 inbox/send_packages/staging/

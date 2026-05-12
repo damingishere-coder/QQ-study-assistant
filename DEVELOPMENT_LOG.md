@@ -1,5 +1,31 @@
 # 开发记录
 
+## 2026-05-12
+
+### QQ 多视频发送和目标确认修复
+
+- `app/qq_automation.py`：为资料包发送创建 staging 目录，逐个建立视频 symlink，并记录 staging 文件数量。
+- 发送前校验 `resolved_videos`、staging 文件数量和 QQ OCR/按钮确认数量；如果多视频只确认到 1 个，停止发送话术和 Windows 回写。
+- QQ 目标确认不再只返回输入 QQ；发送前要求搜索结果精确包含目标 QQ，并读取当前会话标题确认客户或 QQ。
+- 针对 QQ 搜索框未稳定输入的问题，搜索目标时先尝试辅助功能填入，再点击左侧搜索框，最后降级 `Command+F`，并用 OCR 确认目标 QQ 已出现在搜索区域。
+- 搜索出联系人后新增明确点击确认步骤：优先用辅助功能点击精确 QQ 结果，如果搜索弹层未关闭则点击第一条联系人结果坐标。
+- 自动发送前会读取“龙猫云机场”窗口状态；如果发送前为“已连接”，先点电源按钮断开 VPN，发送成功或失败后再恢复到已连接状态，不退出龙猫云程序。
+- 新增 `inbox/send_packages/qq_send.log` 诊断日志，记录搜索、点击、会话确认、视频数量确认和失败阶段。
+- `app/main.py` / `app/storage.py`：保存 QQ 确认数量、staging 目录信息、目标确认文本和失败详情。
+- 旧版单任务 `/api/tasks/{task_id}/send-qq` 也增加目标 QQ 和视频数量确认保护，避免未 prepare 直接发送并回写。
+- `app/templates/index.html`：页面显示资料包视频数、QQ 实际确认数、staging 文件数；多视频只确认到 1 个时高亮失败原因。
+- `.gitignore`：忽略 `inbox/send_packages/*.log`。
+- `tests/test_send_packages.py`：补充 QQ 搜索输入成功/失败、搜索结果点击、龙猫 VPN 断开/恢复分支测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`20 passed`。
+
 ## 2026-05-11
 
 ### 当前项目核查

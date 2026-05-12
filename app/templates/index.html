@@ -95,7 +95,7 @@
               <dl class="package-meta">
                 <div>
                   <dt>视频数量</dt>
-                  <dd>{{ package.video_count }} 个</dd>
+                  <dd>资料包 {{ package.video_count }} 个</dd>
                 </div>
                 <div>
                   <dt>批次/来源</dt>
@@ -125,11 +125,21 @@
                 </div>
                 <div>
                   <dt>视频确认</dt>
-                  <dd>
+                  <dd class="{% if package.qq_video_confirmation_incomplete %}danger-text{% endif %}">
                     {% if package.qq_expected_file_count %}
-                      {{ package.qq_confirmed_file_count or 0 }} / {{ package.qq_expected_file_count }}
+                      QQ 已确认 {{ package.qq_confirmed_file_count or 0 }} / {{ package.qq_expected_file_count }}
                     {% else %}
                       未确认
+                    {% endif %}
+                  </dd>
+                </div>
+                <div>
+                  <dt>临时发送目录</dt>
+                  <dd>
+                    {% if package.qq_staging_file_count %}
+                      {{ package.qq_staging_file_count }} 个文件
+                    {% else %}
+                      未创建
                     {% endif %}
                   </dd>
                 </div>
@@ -142,6 +152,18 @@
                   <dd>{{ package.last_sent_at or '-' }}</dd>
                 </div>
               </dl>
+
+              {% if package.qq_only_one_video_confirmed %}
+                <div class="error-banner">
+                  <strong>多视频资料包只确认到 1 个视频。</strong>
+                  <span>资料包共有 {{ package.video_count }} 个视频，但 QQ 实际只确认到 1 个；系统已停止发送话术和回写 Windows。</span>
+                </div>
+              {% elif package.qq_video_confirmation_incomplete %}
+                <div class="error-banner">
+                  <strong>QQ 视频数量确认不完整。</strong>
+                  <span>应发送 {{ package.qq_expected_file_count }} 个，QQ 实际确认 {{ package.qq_confirmed_file_count or 0 }} 个；系统不会回写 Windows 为已发送。</span>
+                </div>
+              {% endif %}
 
               {% if package.last_callback_error %}
                 <div class="warning-banner">
