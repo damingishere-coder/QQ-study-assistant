@@ -43,7 +43,7 @@ cd /Users/hyunl/QQStudyAssistantMac
 ./.venv/bin/python -m pytest -q
 ```
 
-当前已知结果：`20 passed`。
+当前已知结果：`24 passed`。
 
 ## 不要提交这些内容
 

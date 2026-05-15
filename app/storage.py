@@ -162,9 +162,14 @@ def _normalize_package(package_data: dict[str, Any], package_date: str | None = 
     normalized["qq_expected_file_count"] = expected_count
     normalized["qq_video_confirmation_incomplete"] = bool(expected_count > 0 and confirmed_count != expected_count)
     normalized["qq_only_one_video_confirmed"] = bool(normalized["video_count"] > 1 and confirmed_count == 1)
+    callback_retry_versions = {
+        "nas-finder-bulk-v1",
+        "nas-file-url-sequential-v1",
+        "nas-file-url-sized-batches-v1",
+    }
     normalized["can_retry_callback"] = bool(
         normalized.get("last_callback_error")
-        and normalized.get("qq_auto_send_version")
+        and normalized.get("qq_auto_send_version") in callback_retry_versions
         and normalized.get("qq_target_confirmed")
         and normalized["video_count"] > 0
         and confirmed_count == normalized["video_count"]
@@ -223,6 +228,14 @@ def _merge_local_package_state(new_package: dict[str, Any], old_package: dict[st
         "qq_staging_dir",
         "qq_staging_file_count",
         "qq_staging_files",
+        "qq_send_method",
+        "qq_source_dirs",
+        "qq_selected_file_count",
+        "qq_file_batch_max_bytes",
+        "qq_video_total_bytes",
+        "qq_file_batches",
+        "qq_failed_batch_index",
+        "qq_failed_file_index",
     ]
     for key in state_keys:
         if old_package.get(key):

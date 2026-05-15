@@ -1,5 +1,121 @@
 # 开发记录
 
+## 2026-05-15
+
+### QQ 视频按大小分批发送，避免闪传
+
+- `app/qq_automation.py`：资料包自动发送主流程升级为 `nas-file-url-sized-batches-v1`；发送前读取每个 NAS 视频大小，按 1.9GB 安全线上限保持原顺序贪心分批，单个视频超过上限时发送前停止。
+- 每批视频会一次性写入 macOS 文件 URL 剪贴板并校验路径顺序，再粘贴到 QQ；如果 QQ 当前发送区域或弹窗出现 `文件总大小超过`、`闪传发送`、`闪送`、`发送异常`、`发送失败`、`重新发送`，立即停止后续批次、话术和 Windows 回写。
+- `app/main.py` / `app/storage.py` / 页面：成功和失败记录新增批次大小上限、总大小、批次列表和失败批次/文件序号；安全回写重试允许 `nas-file-url-sized-batches-v1`，仍要求目标 QQ 已确认且视频数量完整。
+- `tests/test_send_packages.py`：新增分批算法、多文件 pasteboard 顺序校验、批次发送顺序、第二批闪传停发、超大单文件发送前停发和批次闪传文案识别测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q tests/test_send_packages.py
+```
+
+结果：`52 passed`。
+
+### NAS 文件剪贴板逐个发送修复
+
+- `app/qq_automation.py`：资料包自动发送主流程切换为 `nas-file-url-sequential-v1`，不再依赖 Finder 前台多选和 `Command+C`；每个 NAS 视频会通过 AppKit `NSPasteboard` 写入单个文件 URL，并在写入后校验剪贴板路径。
+- 自动发送改为逐个视频复制到剪贴板、粘贴到 QQ、确认 `发送(1)`/当前文件名、检查闪送或发送异常、再发送下一个；所有视频成功后才发送话术并回写 Windows。
+- `app/main.py` / `app/storage.py`：新版发送记录和安全回写重试支持 `nas-file-url-sequential-v1`，仍要求目标 QQ 已确认且视频数量完整。
+- `tests/test_send_packages.py`：新增 pasteboard 写入/校验失败、逐个发送顺序、第二个视频失败记录已发送数量等回归测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q tests/test_send_packages.py
+```
+
+结果：`42 passed`。
+
+## 2026-05-14
+
+### QQ 批量挂载识别 0 个修复
+
+- `app/qq_automation.py`：Finder 批量发送粘贴后，不再只依赖全屏 OCR 确认 `发送(N)`；新增 QQ 文件发送区域 OCR 和 QQ 辅助功能按钮文本作为放行确认来源，并记录辅助功能可见文本辅助排查，避免 QQ 已弹出发送确认但全屏 OCR 读不到时误判为 0 个。
+- `app/qq_automation.py`：Finder 批量流程现在会捕获挂载确认异常，并把 `nas-finder-bulk-v1`、NAS 来源目录、Finder 已选中文件数、最后可见文本写入失败详情，页面和本地记录能准确说明“Finder 已粘贴，QQ 确认失败”。
+- `tests/test_send_packages.py`：新增回归测试覆盖辅助功能 `发送(8)` 计数、局部发送区域文件名计数、不同来源文件名不叠加误算，以及确认异常时保留 Finder/NAS 诊断信息。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`37 passed`。
+
+### Finder NAS 文件查找修复
+
+- `app/qq_automation.py`：Finder 批量复制 NAS 视频时，不再用 `file name of folder` 按文件名查找；改为把每个完整 POSIX 视频路径转成 Finder alias 后一次性设为 selection，避免中文 NAS 目录或 Finder 名称索引导致“Finder 未找到文件”。
+- `tests/test_send_packages.py`：新增 AppleScript 生成回归测试，确保 Finder 复制使用完整 POSIX file alias。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`33 passed`。
+
+### NAS Finder 批量直发和今日队列
+
+- `app/qq_automation.py`：资料包自动发送主流程切换为 `nas-finder-bulk-v1`，按视频父目录分组，通过 Finder 从 NAS 目录一次选中复制同目录视频，再粘贴到 QQ 并用 `发送(N)`/文件名 OCR 确认总数量。
+- 新流程不创建本地视频缓存；成功记录 `qq_send_method`、`qq_source_dirs`、`qq_selected_file_count`，继续以目标 QQ 确认和视频数量确认作为 Windows 回写前置条件。
+- `app/main.py` / `app/models.py`：新增 `/api/send-packages/queue/start` 和 `/api/send-packages/queue/{queue_id}`，今日队列按页面顺序串行发送，遇到第一个失败客户立即停止。
+- `app/templates/index.html`：新增“发送今日待发送队列”按钮和队列轮询；队列运行时禁用单客户自动发送按钮。
+- `tests/test_send_packages.py`：新增 NAS 路径分组、Finder 批量复制、跨目录粘贴、数量不完整保护、队列成功和队列失败停止测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`32 passed`。
+
+### QQ 第一个视频误报闪送异常修复
+
+- `app/qq_automation.py`：逐个发送视频时，不再用全屏 OCR 判断“闪送/异常/重新发送”，改为只读取 QQ 当前发送状态区域，避免聊天记录或旁边窗口里的历史 `重新发送` 文本误拦截第一个视频。
+- `闪送`、`发送异常`、`发送失败`、`重新发送` 必须和当前视频文件名同时出现在发送状态区域时才判定为当前视频异常；否则走发送确认超时保护，不回写 Windows。
+- `tests/test_send_packages.py`：新增历史聊天 `重新发送` 不拦截当前视频、当前视频 `重新发送` 仍拦截的回归测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`26 passed`。
+
+### QQ 搜索结果点击位置修正
+
+- `app/qq_automation.py`：坐标 fallback 点击联系人搜索结果时，将点击点从 OCR/辅助功能识别中心上移 32px，并保留搜索框下方安全边界，避免点回搜索输入框。
+- 坐标 fallback 的横向点击点改为联系人卡片左侧稳定区域，避开 QQ 号文本和聊天记录区域。
+- 如果坐标点击后 QQ 搜索弹层仍未关闭，会继续尝试按 Enter 打开当前高亮联系人；仍未进入会话时，再对原始识别中心做一次双击兜底。
+- 资料包自动发送不再通过 QQ 文件选择器批量发送，改为逐个把原始视频文件粘贴到聊天框发送，避免触发闪送/接收异常路径。
+- 如果逐个发送过程中 OCR 识别到“闪送”“发送异常”“发送失败”“重新发送”，立即停止后续视频、话术和 Windows 回写。
+- QQ 发送日志新增原始点击坐标、调整后点击坐标、上移偏移量和安全边界，方便真实联调复盘。
+- `tests/test_send_packages.py`：更新坐标 fallback 单测，并新增 Enter 兜底、双击兜底、聊天框逐个发送、闪送异常保护和靠近搜索框时的边界保护测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`24 passed`。
+
 ## 2026-05-12
 
 ### QQ 多视频发送和目标确认修复

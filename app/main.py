@@ -1,5 +1,7 @@
 import json
 import subprocess
+import threading
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urljoin
@@ -24,6 +26,7 @@ from .models import (
     CallbackRetryPayload,
     PackageCallbackPayload,
     PackageListResponse,
+    PackageQueueStartPayload,
     QQPreparePayload,
     QQSendPayload,
     TaskListResponse,
@@ -67,7 +70,17 @@ WINDOWS_CONNECTION_ERROR_PREFIX = (
     "http://192.168.1.25:8765/api/health"
 )
 LOCAL_TIMEZONE = timezone(timedelta(hours=8))
-PACKAGE_QQ_AUTO_SEND_VERSION = "multi-file-v3"
+PACKAGE_QQ_NAS_FINDER_BULK_VERSION = "nas-finder-bulk-v1"
+PACKAGE_QQ_FILE_URL_SEQUENTIAL_VERSION = "nas-file-url-sequential-v1"
+PACKAGE_QQ_FILE_URL_SIZED_BATCHES_VERSION = "nas-file-url-sized-batches-v1"
+PACKAGE_QQ_AUTO_SEND_VERSION = PACKAGE_QQ_FILE_URL_SIZED_BATCHES_VERSION
+PACKAGE_QQ_RETRY_ALLOWED_VERSIONS = {
+    PACKAGE_QQ_NAS_FINDER_BULK_VERSION,
+    PACKAGE_QQ_FILE_URL_SEQUENTIAL_VERSION,
+    PACKAGE_QQ_FILE_URL_SIZED_BATCHES_VERSION,
+}
+QUEUE_LOCK = threading.Lock()
+SEND_PACKAGE_QUEUE_STATE: dict[str, Any] = {}
 
 
 def _parse_task_json(raw_task_json: str) -> dict[str, Any]:
@@ -592,11 +605,59 @@ def _mark_package_callback_success(
     }
 
 
-@app.post("/api/send-packages/{package_id}/send-qq")
-def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
-    if not payload.confirm:
-        raise HTTPException(status_code=400, detail="confirm 必须为 true，才允许执行 QQ 最终发送")
+def _save_package_send_failure(
+    package_id: str,
+    package_data: dict[str, Any],
+    *,
+    exc: Exception,
+    sent_at: str,
+    final_message_text: str,
+) -> None:
+    error_details = getattr(exc, "details", {})
+    package_data["qq_send_error"] = str(exc)
+    package_data["qq_send_attempt_at"] = sent_at
+    package_data["qq_send_status"] = "发送失败"
+    package_data["qq_expected_file_count"] = (
+        _safe_int(error_details.get("expected_file_count"))
+        or len(package_data.get("videos") or [])
+    )
+    package_data["qq_confirmed_file_count"] = (
+        _safe_int(error_details.get("confirmed_file_count"))
+        if error_details.get("confirmed_file_count") is not None
+        else (_safe_int(package_data.get("qq_confirmed_file_count")) or 0)
+    )
+    if error_details.get("qq_staging_dir"):
+        package_data["qq_staging_dir"] = error_details.get("qq_staging_dir")
+    if error_details.get("qq_staging_file_count") is not None:
+        package_data["qq_staging_file_count"] = error_details.get("qq_staging_file_count")
+    if error_details.get("qq_staging_files"):
+        package_data["qq_staging_files"] = error_details.get("qq_staging_files")
+    if error_details.get("qq_send_method"):
+        package_data["qq_send_method"] = error_details.get("qq_send_method")
+        package_data["qq_auto_send_version"] = error_details.get("qq_send_method")
+    if error_details.get("qq_source_dirs"):
+        package_data["qq_source_dirs"] = error_details.get("qq_source_dirs")
+    if error_details.get("qq_selected_file_count") is not None:
+        package_data["qq_selected_file_count"] = error_details.get("qq_selected_file_count")
+    if error_details.get("qq_file_batch_max_bytes") is not None:
+        package_data["qq_file_batch_max_bytes"] = error_details.get("qq_file_batch_max_bytes")
+    if error_details.get("qq_video_total_bytes") is not None:
+        package_data["qq_video_total_bytes"] = error_details.get("qq_video_total_bytes")
+    if error_details.get("qq_file_batches") is not None:
+        package_data["qq_file_batches"] = error_details.get("qq_file_batches")
+    if error_details.get("failed_batch_index") is not None:
+        package_data["qq_failed_batch_index"] = error_details.get("failed_batch_index")
+    if error_details.get("failed_file_index") is not None:
+        package_data["qq_failed_file_index"] = error_details.get("failed_file_index")
+    if error_details.get("target_qq_number"):
+        package_data["target_qq_number"] = error_details.get("target_qq_number")
+    if error_details.get("confirmation_text"):
+        package_data["qq_target_confirmation_text"] = error_details.get("confirmation_text")
+    package_data["final_message_text"] = final_message_text
+    save_today_package(package_id, package_data)
 
+
+def _send_package_qq_and_callback(package_id: str, payload: QQSendPayload) -> dict[str, Any]:
     try:
         package_data = load_today_package(package_id)
     except FileNotFoundError as exc:
@@ -606,40 +667,10 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
     try:
         sent_result = prepare_and_send_qq_package(package_data, payload.final_message_text)
     except QQAutomationError as exc:
-        error_details = getattr(exc, "details", {})
-        package_data["qq_send_error"] = str(exc)
-        package_data["qq_send_attempt_at"] = sent_at
-        package_data["qq_send_status"] = "发送失败"
-        package_data["qq_expected_file_count"] = (
-            _safe_int(error_details.get("expected_file_count"))
-            or len(package_data.get("videos") or [])
-        )
-        package_data["qq_confirmed_file_count"] = (
-            _safe_int(error_details.get("confirmed_file_count"))
-            if error_details.get("confirmed_file_count") is not None
-            else (_safe_int(package_data.get("qq_confirmed_file_count")) or 0)
-        )
-        if error_details.get("qq_staging_dir"):
-            package_data["qq_staging_dir"] = error_details.get("qq_staging_dir")
-        if error_details.get("qq_staging_file_count") is not None:
-            package_data["qq_staging_file_count"] = error_details.get("qq_staging_file_count")
-        if error_details.get("qq_staging_files"):
-            package_data["qq_staging_files"] = error_details.get("qq_staging_files")
-        if error_details.get("target_qq_number"):
-            package_data["target_qq_number"] = error_details.get("target_qq_number")
-        if error_details.get("confirmation_text"):
-            package_data["qq_target_confirmation_text"] = error_details.get("confirmation_text")
-        package_data["final_message_text"] = payload.final_message_text
-        save_today_package(package_id, package_data)
+        _save_package_send_failure(package_id, package_data, exc=exc, sent_at=sent_at, final_message_text=payload.final_message_text)
         raise HTTPException(status_code=400, detail=f"QQ 自动发送失败，未回写 Windows: {exc}") from exc
     except Exception as exc:
-        package_data["qq_send_error"] = str(exc)
-        package_data["qq_send_attempt_at"] = sent_at
-        package_data["qq_send_status"] = "发送失败"
-        package_data["qq_expected_file_count"] = len(package_data.get("videos") or [])
-        package_data["qq_confirmed_file_count"] = _safe_int(package_data.get("qq_confirmed_file_count")) or 0
-        package_data["final_message_text"] = payload.final_message_text
-        save_today_package(package_id, package_data)
+        _save_package_send_failure(package_id, package_data, exc=exc, sent_at=sent_at, final_message_text=payload.final_message_text)
         raise HTTPException(status_code=500, detail=f"QQ 自动发送失败，未回写 Windows: {exc}") from exc
 
     package_data["qq_send_attempt_at"] = sent_at
@@ -653,6 +684,7 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
     package_data["qq_target_confirmation_text"] = sent_result.get("qq_target_confirmation_text") or ""
     package_data["qq_target_confirmation_source"] = sent_result.get("qq_target_confirmation_source") or ""
     package_data["qq_auto_send_version"] = PACKAGE_QQ_AUTO_SEND_VERSION
+    package_data["qq_send_method"] = sent_result.get("qq_send_method") or PACKAGE_QQ_AUTO_SEND_VERSION
     package_data["qq_expected_file_count"] = sent_result.get("qq_expected_file_count") or len(package_data.get("videos") or [])
     package_data["qq_confirmed_file_count"] = sent_result.get("qq_confirmed_file_count") or 0
     package_data["qq_staging_dir"] = sent_result.get("qq_staging_dir") or ""
@@ -662,6 +694,13 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
         for video in sent_result.get("resolved_videos", [])
         if isinstance(video, dict) and video.get("qq_staging_path")
     ]
+    package_data["qq_source_dirs"] = sent_result.get("qq_source_dirs") or []
+    package_data["qq_selected_file_count"] = sent_result.get("qq_selected_file_count") or 0
+    package_data["qq_file_batch_max_bytes"] = sent_result.get("qq_file_batch_max_bytes") or 0
+    package_data["qq_video_total_bytes"] = sent_result.get("qq_video_total_bytes") or 0
+    package_data["qq_file_batches"] = sent_result.get("qq_file_batches") or []
+    package_data["qq_failed_batch_index"] = None
+    package_data["qq_failed_file_index"] = None
     package_data["qq_send_error"] = ""
     save_today_package(package_id, package_data)
 
@@ -715,15 +754,153 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
         final_message_text=payload.final_message_text,
         note=payload.note,
     )
-    return JSONResponse(
-        {
-            **result,
-            "resolved_videos": sent_result["resolved_videos"],
-            "qq_send_status": package_data.get("qq_send_status"),
-            "qq_expected_file_count": package_data.get("qq_expected_file_count"),
-            "qq_confirmed_file_count": package_data.get("qq_confirmed_file_count"),
-        }
+    return {
+        **result,
+        "resolved_videos": sent_result["resolved_videos"],
+        "qq_send_status": package_data.get("qq_send_status"),
+        "qq_expected_file_count": package_data.get("qq_expected_file_count"),
+        "qq_confirmed_file_count": package_data.get("qq_confirmed_file_count"),
+        "qq_send_method": package_data.get("qq_send_method"),
+        "qq_source_dirs": package_data.get("qq_source_dirs"),
+        "qq_selected_file_count": package_data.get("qq_selected_file_count"),
+        "qq_file_batch_max_bytes": package_data.get("qq_file_batch_max_bytes"),
+        "qq_video_total_bytes": package_data.get("qq_video_total_bytes"),
+        "qq_file_batches": package_data.get("qq_file_batches"),
+    }
+
+
+@app.post("/api/send-packages/{package_id}/send-qq")
+def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="confirm 必须为 true，才允许执行 QQ 最终发送")
+    return JSONResponse(_send_package_qq_and_callback(package_id, payload))
+
+
+def _queue_snapshot() -> dict[str, Any]:
+    with QUEUE_LOCK:
+        return dict(SEND_PACKAGE_QUEUE_STATE)
+
+
+def _set_queue_state(**updates: Any) -> None:
+    with QUEUE_LOCK:
+        SEND_PACKAGE_QUEUE_STATE.update(updates)
+        SEND_PACKAGE_QUEUE_STATE["updated_at"] = _now_iso()
+
+
+def _queue_is_running() -> bool:
+    with QUEUE_LOCK:
+        return SEND_PACKAGE_QUEUE_STATE.get("status") == "running"
+
+
+def _run_send_package_queue(queue_id: str, payload: PackageQueueStartPayload) -> None:
+    succeeded: list[dict[str, Any]] = []
+    failed: dict[str, Any] | None = None
+    package_ids = [str(package_id) for package_id in payload.package_ids]
+    for index, package_id in enumerate(package_ids):
+        remaining = package_ids[index + 1 :]
+        _set_queue_state(current_package_id=package_id, remaining_package_ids=remaining)
+        final_message_text = payload.final_message_text_by_package_id.get(package_id) or ""
+        if not final_message_text.strip():
+            failed = {
+                "package_id": package_id,
+                "status_code": 400,
+                "error": "资料包缺少最终发送话术，队列已停止。",
+            }
+            _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
+            return
+        try:
+            result = _send_package_qq_and_callback(
+                package_id,
+                QQSendPayload(confirm=True, final_message_text=final_message_text, note=payload.note),
+            )
+        except HTTPException as exc:
+            failed = {
+                "package_id": package_id,
+                "status_code": exc.status_code,
+                "error": str(exc.detail),
+            }
+            _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
+            return
+        except Exception as exc:
+            failed = {
+                "package_id": package_id,
+                "status_code": 500,
+                "error": str(exc),
+            }
+            _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
+            return
+
+        succeeded.append(
+            {
+                "package_id": package_id,
+                "message": result.get("message"),
+                "qq_confirmed_file_count": result.get("qq_confirmed_file_count"),
+            }
+        )
+        _set_queue_state(succeeded=succeeded)
+
+    _set_queue_state(
+        status="completed",
+        current_package_id=None,
+        remaining_package_ids=[],
+        succeeded=succeeded,
+        failed=None,
+        completed_at=_now_iso(),
     )
+
+
+@app.post("/api/send-packages/queue/start")
+def start_send_package_queue(payload: PackageQueueStartPayload) -> dict[str, Any]:
+    if not payload.confirm:
+        raise HTTPException(status_code=400, detail="confirm 必须为 true，才允许启动 QQ 队列发送")
+    package_ids = [str(package_id) for package_id in payload.package_ids if str(package_id).strip()]
+    if not package_ids:
+        raise HTTPException(status_code=400, detail="队列至少需要 1 个资料包")
+    if _queue_is_running():
+        raise HTTPException(status_code=409, detail="已有 QQ 发送队列正在运行，请等待完成后再启动。")
+
+    known_packages = {str(package.get("package_id")): package for package in list_today_packages(include_completed=True)}
+    missing_ids = [package_id for package_id in package_ids if package_id not in known_packages]
+    if missing_ids:
+        raise HTTPException(status_code=404, detail=f"资料包不存在: {', '.join(missing_ids)}")
+
+    queue_id = uuid.uuid4().hex
+    now = _now_iso()
+    with QUEUE_LOCK:
+        SEND_PACKAGE_QUEUE_STATE.clear()
+        SEND_PACKAGE_QUEUE_STATE.update(
+            {
+                "ok": True,
+                "queue_id": queue_id,
+                "status": "running",
+                "started_at": now,
+                "updated_at": now,
+                "package_ids": package_ids,
+                "current_package_id": None,
+                "remaining_package_ids": package_ids,
+                "succeeded": [],
+                "failed": None,
+                "total_packages": len(package_ids),
+                "total_videos": sum(len(known_packages[package_id].get("videos") or []) for package_id in package_ids),
+            }
+        )
+
+    worker = threading.Thread(target=_run_send_package_queue, args=(queue_id, payload), daemon=True)
+    worker.start()
+    return {
+        "ok": True,
+        "queue_id": queue_id,
+        "status": "running",
+        "message": "QQ 今日资料包队列已启动",
+    }
+
+
+@app.get("/api/send-packages/queue/{queue_id}")
+def get_send_package_queue(queue_id: str) -> dict[str, Any]:
+    state = _queue_snapshot()
+    if not state or state.get("queue_id") != queue_id:
+        raise HTTPException(status_code=404, detail="QQ 发送队列不存在或已被新队列覆盖")
+    return {"ok": True, **state}
 
 
 @app.post("/api/send-packages/{package_id}/retry-callback")
@@ -733,10 +910,10 @@ def retry_package_callback(package_id: str, payload: CallbackRetryPayload) -> JS
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if package_data.get("qq_auto_send_version") != PACKAGE_QQ_AUTO_SEND_VERSION:
+    if package_data.get("qq_auto_send_version") not in PACKAGE_QQ_RETRY_ALLOWED_VERSIONS:
         raise HTTPException(
             status_code=400,
-            detail="这个资料包不是新版多视频全自动发送流程产生的记录，不能直接重试回写。请重新点击“自动发送这个客户资料包”，避免把未完整发送的视频误标为已完成。",
+            detail="这个资料包不是新版 NAS 自动发送流程产生的记录，不能直接重试回写。请重新点击“自动发送这个客户资料包”，避免把未完整发送的视频误标为已完成。",
         )
 
     if not package_data.get("qq_target_confirmed"):

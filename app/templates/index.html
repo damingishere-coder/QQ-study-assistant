@@ -41,6 +41,7 @@
           <button type="button" onclick="saveWindowsConfig()">保存地址</button>
           <button type="button" onclick="checkWindowsHealth()">检查连接</button>
           <button type="button" class="success" onclick="refreshTodayPackages()">刷新今日名单</button>
+          <button type="button" class="warning" id="queue-send-button" onclick="startPackageQueue()">发送今日待发送队列</button>
         </div>
 
         <dl class="endpoint-list">
@@ -73,14 +74,20 @@
 
       <section class="notice">
         <strong>人工确认流程：</strong>
-        核对客户、QQ 号、话术和全部视频 → 点击“自动发送这个客户资料包” → 系统先按资料包 QQ 号搜索并确认客户 → 通过 QQ 文件选择器添加全部视频并识别确认数量 → 只有目标客户和全部视频都确认后才发送视频、发送话术并回写 Windows。
+        核对客户、QQ 号、话术和全部视频 → 点击“自动发送这个客户资料包”或“发送今日待发送队列” → 系统先按资料包 QQ 号搜索并确认客户 → 通过 Finder 从 NAS 一次批量复制同目录视频并粘贴到 QQ → 只有目标客户和全部视频都确认后才发送话术并回写 Windows。
         如果 QQ 视频确认失败，不会发送话术，也不会回写 Windows；如果仅回写失败，只能“重试回写”，不会重复发送 QQ。
       </section>
 
       <section class="package-list">
         {% if packages %}
           {% for package in packages %}
-            <article class="package-card" data-package-id="{{ package.package_id }}">
+            <article
+              class="package-card"
+              data-package-id="{{ package.package_id }}"
+              data-local-status="{{ package.local_status }}"
+              data-can-retry-callback="{{ 'true' if package.can_retry_callback else 'false' }}"
+              data-video-count="{{ package.video_count }}"
+            >
               <header class="package-header">
                 <div>
                   <p class="task-id">资料包 #{{ package.package_id }}</p>
@@ -136,7 +143,11 @@
                 <div>
                   <dt>临时发送目录</dt>
                   <dd>
-                    {% if package.qq_staging_file_count %}
+                    {% if package.qq_file_batches %}
+                      {{ package.qq_file_batches | length }} 批 / {{ package.qq_selected_file_count or 0 }} 个 NAS 文件
+                    {% elif package.qq_source_dirs %}
+                      {{ package.qq_selected_file_count or 0 }} 个 NAS 文件 / {{ package.qq_source_dirs | length }} 个目录
+                    {% elif package.qq_staging_file_count %}
                       {{ package.qq_staging_file_count }} 个文件
                     {% else %}
                       未创建
@@ -215,7 +226,7 @@
                 {% elif package.local_status == '已发送' %}
                   <button type="button" class="sent" disabled>已发送</button>
                 {% else %}
-                  <button type="button" class="success" onclick='sendPackage({{ package.package_id | tojson }})'>自动发送这个客户资料包</button>
+                  <button type="button" class="success package-send-button" onclick='sendPackage({{ package.package_id | tojson }})'>自动发送这个客户资料包</button>
                 {% endif %}
               </div>
             </article>
@@ -406,6 +417,82 @@
         } catch (error) {
           alert(error.message);
           window.location.reload();
+        }
+      }
+
+      function queueCandidateCards() {
+        return Array.from(document.querySelectorAll(".package-card")).filter((card) => {
+          return card.dataset.localStatus !== "已发送" && card.dataset.canRetryCallback !== "true";
+        });
+      }
+
+      function setPackageButtonsDisabled(disabled) {
+        document.querySelectorAll(".package-send-button").forEach((button) => {
+          button.disabled = disabled;
+        });
+        const queueButton = document.getElementById("queue-send-button");
+        if (queueButton) {
+          queueButton.disabled = disabled;
+        }
+      }
+
+      async function startPackageQueue() {
+        const cards = queueCandidateCards();
+        const packageIds = cards.map((card) => card.dataset.packageId);
+        const totalVideos = cards.reduce((sum, card) => sum + Number(card.dataset.videoCount || 0), 0);
+        if (!packageIds.length) {
+          alert("当前没有可队列发送的待发送资料包。");
+          return;
+        }
+        const confirmed = window.confirm(`确认要按页面顺序队列发送 ${packageIds.length} 个客户、共 ${totalVideos} 个视频吗？\n\n队列会遇到第一个失败客户立即停止，后续客户不会继续发送。`);
+        if (!confirmed) {
+          return;
+        }
+
+        const finalMessageTextByPackageId = {};
+        for (const packageId of packageIds) {
+          finalMessageTextByPackageId[packageId] = document.getElementById(`message-${packageId}`).value.trim();
+        }
+
+        try {
+          setPackageButtonsDisabled(true);
+          const data = await requestJson("/api/send-packages/queue/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              confirm: true,
+              package_ids: packageIds,
+              final_message_text_by_package_id: finalMessageTextByPackageId,
+              note: "Mac 队列自动发送成功",
+            }),
+          });
+          pollPackageQueue(data.queue_id);
+        } catch (error) {
+          setPackageButtonsDisabled(false);
+          alert(error.message);
+        }
+      }
+
+      async function pollPackageQueue(queueId) {
+        try {
+          const data = await requestJson(`/api/send-packages/queue/${encodeURIComponent(queueId)}`);
+          const succeededCount = Array.isArray(data.succeeded) ? data.succeeded.length : 0;
+          if (data.status === "running") {
+            setWindowsStatus(`队列发送中 ${succeededCount}/${data.total_packages}`, "status-待发送");
+            window.setTimeout(() => pollPackageQueue(queueId), 2500);
+            return;
+          }
+          if (data.status === "completed") {
+            alert(`队列发送完成：${succeededCount}/${data.total_packages} 个客户已发送并回写。`);
+            window.location.reload();
+            return;
+          }
+          const failed = data.failed || {};
+          alert(`队列已停止：资料包 ${failed.package_id || ""} 发送失败。\n${failed.error || "未知错误"}`);
+          window.location.reload();
+        } catch (error) {
+          setPackageButtonsDisabled(false);
+          alert(`读取队列状态失败：${error.message}`);
         }
       }
 

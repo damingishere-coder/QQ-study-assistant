@@ -49,6 +49,16 @@ class CallbackRetryPayload(BaseModel):
     final_message_text: str | None = Field(None, description="最终发送话术，不传则使用资料包已保存的话术")
 
 
+class PackageQueueStartPayload(BaseModel):
+    confirm: bool = Field(..., description="必须为 true 才允许启动今日资料包队列发送")
+    package_ids: list[str] = Field(default_factory=list, description="要发送的资料包 ID，按页面顺序执行")
+    final_message_text_by_package_id: dict[str, str] = Field(
+        default_factory=dict,
+        description="每个资料包最终发送话术",
+    )
+    note: str = Field("Mac 队列自动发送成功", description="回写 Windows 的备注")
+
+
 class TaskListResponse(BaseModel):
     ok: bool
     tasks: list[dict[str, Any]]

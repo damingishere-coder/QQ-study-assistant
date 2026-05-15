@@ -19,7 +19,7 @@ class StorageTests(unittest.TestCase):
                 "local_status": "已发送",
                 "callback_status": "已回写",
                 "qq_send_status": "已发送",
-                "qq_auto_send_version": "multi-file-v3",
+                "qq_auto_send_version": "chatbox-sequential-v1",
                 "qq_expected_file_count": 2,
                 "qq_confirmed_file_count": 2,
                 "videos": [
@@ -346,6 +346,84 @@ class SendPackageApiTests(unittest.TestCase):
         callback.assert_not_called()
         self.assertEqual(saved_packages[-1]["target_qq_number"], "99999")
 
+    def test_queue_sends_packages_in_order_and_records_completion(self) -> None:
+        import app.main as main
+        from app.models import PackageQueueStartPayload
+
+        sent: list[tuple[str, str]] = []
+
+        def fake_send(package_id: str, payload):
+            sent.append((package_id, payload.final_message_text))
+            return {"message": "ok", "qq_confirmed_file_count": 8}
+
+        package_map = {
+            "pkg-a": {"package_id": "pkg-a", "videos": [{"video_id": 1}]},
+            "pkg-b": {"package_id": "pkg-b", "videos": [{"video_id": 2}, {"video_id": 3}]},
+        }
+
+        with (
+            patch.object(main, "_send_package_qq_and_callback", side_effect=fake_send),
+            patch.object(main, "_now_iso", return_value="now"),
+            patch.object(main.threading.Thread, "start"),
+        ):
+            main.SEND_PACKAGE_QUEUE_STATE.clear()
+            payload = PackageQueueStartPayload(
+                confirm=True,
+                package_ids=["pkg-a", "pkg-b"],
+                final_message_text_by_package_id={"pkg-a": "hello a", "pkg-b": "hello b"},
+                note="queue",
+            )
+            with patch.object(main, "list_today_packages", return_value=list(package_map.values())):
+                response = main.start_send_package_queue(payload)
+            main._run_send_package_queue(response["queue_id"], payload)
+            state = main.get_send_package_queue(response["queue_id"])
+
+        self.assertEqual(sent, [("pkg-a", "hello a"), ("pkg-b", "hello b")])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(len(state["succeeded"]), 2)
+        main.SEND_PACKAGE_QUEUE_STATE.clear()
+
+    def test_queue_stops_on_first_failed_package(self) -> None:
+        import app.main as main
+        from app.models import PackageQueueStartPayload
+
+        sent: list[str] = []
+
+        def fake_send(package_id: str, _payload):
+            sent.append(package_id)
+            if package_id == "pkg-b":
+                raise main.HTTPException(status_code=400, detail="QQ failed")
+            return {"message": "ok", "qq_confirmed_file_count": 8}
+
+        packages = [
+            {"package_id": "pkg-a", "videos": [{"video_id": 1}]},
+            {"package_id": "pkg-b", "videos": [{"video_id": 2}]},
+            {"package_id": "pkg-c", "videos": [{"video_id": 3}]},
+        ]
+        payload = PackageQueueStartPayload(
+            confirm=True,
+            package_ids=["pkg-a", "pkg-b", "pkg-c"],
+            final_message_text_by_package_id={"pkg-a": "a", "pkg-b": "b", "pkg-c": "c"},
+            note="queue",
+        )
+
+        with (
+            patch.object(main, "_send_package_qq_and_callback", side_effect=fake_send),
+            patch.object(main, "_now_iso", return_value="now"),
+            patch.object(main, "list_today_packages", return_value=packages),
+            patch.object(main.threading.Thread, "start"),
+        ):
+            main.SEND_PACKAGE_QUEUE_STATE.clear()
+            response = main.start_send_package_queue(payload)
+            main._run_send_package_queue(response["queue_id"], payload)
+            state = main.get_send_package_queue(response["queue_id"])
+
+        self.assertEqual(sent, ["pkg-a", "pkg-b"])
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["failed"]["package_id"], "pkg-b")
+        self.assertEqual(state["remaining_package_ids"], ["pkg-c"])
+        main.SEND_PACKAGE_QUEUE_STATE.clear()
+
 
 class QQAutomationTests(unittest.TestCase):
     def test_package_auto_send_sends_files_before_text(self) -> None:
@@ -369,12 +447,24 @@ class QQAutomationTests(unittest.TestCase):
             def record(name: str):
                 def inner(*_args, **_kwargs):
                     events.append(name)
-                    if name == "attach_and_send_files":
+                    if name == "send_files_sized_batches":
                         return {
                             "qq_confirmed_file_count": 2,
-                            "qq_staging_dir": "/tmp/staging",
-                            "qq_staging_file_count": 2,
-                            "qq_staging_files": ["/tmp/staging/01-a.mp4", "/tmp/staging/02-b.mp4"],
+                            "qq_send_method": "nas-file-url-sized-batches-v1",
+                            "qq_source_dirs": [tmpdir],
+                            "qq_selected_file_count": 2,
+                            "qq_file_batch_max_bytes": 1_900_000_000,
+                            "qq_video_total_bytes": 2,
+                            "qq_file_batches": [
+                                {
+                                    "batch_index": 1,
+                                    "start_file_index": 1,
+                                    "end_file_index": 2,
+                                    "file_count": 2,
+                                    "total_bytes": 2,
+                                    "file_names": ["a.mp4", "b.mp4"],
+                                }
+                            ],
                         }
                     return None
 
@@ -395,19 +485,18 @@ class QQAutomationTests(unittest.TestCase):
                         "qq_target_confirmation_source": "test",
                     },
                 ),
-                patch.object(qq_automation, "_attach_and_send_files", side_effect=record("attach_and_send_files")),
+                patch.object(qq_automation, "_send_files_via_chat_box_sized_batches", side_effect=record("send_files_sized_batches")),
                 patch.object(qq_automation, "_paste_text", side_effect=record("paste_text")),
                 patch.object(qq_automation, "_send_prepared_message_now", side_effect=record("send_text")),
             ):
                 result = qq_automation.prepare_and_send_qq_package(package_data, "hello")
 
-        self.assertEqual(events, ["activate", "confirm_target", "attach_and_send_files", "paste_text", "send_text"])
+        self.assertEqual(events, ["activate", "confirm_target", "send_files_sized_batches", "paste_text", "send_text"])
         self.assertEqual(result["qq_expected_file_count"], 2)
         self.assertEqual(result["qq_confirmed_file_count"], 2)
-        self.assertEqual(
-            [video["qq_staging_path"] for video in result["resolved_videos"]],
-            ["/tmp/staging/01-a.mp4", "/tmp/staging/02-b.mp4"],
-        )
+        self.assertEqual(result["qq_send_method"], "nas-file-url-sized-batches-v1")
+        self.assertEqual(result["qq_file_batch_max_bytes"], 1_900_000_000)
+        self.assertEqual(len(result["qq_file_batches"]), 1)
 
     def test_package_auto_send_passes_all_video_paths_to_attach(self) -> None:
         import app.qq_automation as qq_automation
@@ -429,13 +518,25 @@ class QQAutomationTests(unittest.TestCase):
                 ],
             }
 
-            def fake_attach(video_paths: list[Path], **_kwargs):
+            def fake_send_files(video_paths: list[Path], **_kwargs):
                 captured_paths.extend(video_paths)
                 return {
                     "qq_confirmed_file_count": 3,
-                    "qq_staging_dir": "/tmp/staging",
-                    "qq_staging_file_count": 3,
-                    "qq_staging_files": ["/tmp/staging/01-a.mp4", "/tmp/staging/02-b.mp4", "/tmp/staging/03-c.mp4"],
+                    "qq_send_method": "nas-file-url-sized-batches-v1",
+                    "qq_source_dirs": [tmpdir],
+                    "qq_selected_file_count": 3,
+                    "qq_file_batch_max_bytes": 1_900_000_000,
+                    "qq_video_total_bytes": 15,
+                    "qq_file_batches": [
+                        {
+                            "batch_index": 1,
+                            "start_file_index": 1,
+                            "end_file_index": 3,
+                            "file_count": 3,
+                            "total_bytes": 15,
+                            "file_names": ["a.mp4", "b.mp4", "c.mp4"],
+                        }
+                    ],
                 }
 
             with (
@@ -452,7 +553,7 @@ class QQAutomationTests(unittest.TestCase):
                         "qq_target_confirmation_source": "test",
                     },
                 ),
-                patch.object(qq_automation, "_attach_and_send_files", side_effect=fake_attach),
+                patch.object(qq_automation, "_send_files_via_chat_box_sized_batches", side_effect=fake_send_files),
                 patch.object(qq_automation, "_paste_text"),
                 patch.object(qq_automation, "_send_prepared_message_now"),
             ):
@@ -460,7 +561,287 @@ class QQAutomationTests(unittest.TestCase):
 
         self.assertEqual(captured_paths, [first_video, second_video, third_video])
         self.assertEqual(result["qq_expected_file_count"], 3)
-        self.assertEqual(result["qq_staging_file_count"], 3)
+        self.assertEqual(result["qq_selected_file_count"], 3)
+        self.assertEqual(result["qq_video_total_bytes"], 15)
+
+    def test_group_video_paths_by_parent_preserves_order(self) -> None:
+        import app.qq_automation as qq_automation
+
+        videos = [
+            Path("/nas/a/1.mp4"),
+            Path("/nas/b/2.mp4"),
+            Path("/nas/a/3.mp4"),
+        ]
+
+        groups = qq_automation._group_video_paths_by_parent(videos)
+
+        self.assertEqual([group["parent"] for group in groups], [Path("/nas/a"), Path("/nas/b")])
+        self.assertEqual(groups[0]["files"], [Path("/nas/a/1.mp4"), Path("/nas/a/3.mp4")])
+        self.assertEqual(groups[1]["files"], [Path("/nas/b/2.mp4")])
+
+    def test_plan_sized_file_batches_keeps_small_total_together(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / f"{index}.mp4" for index in range(3)]
+            for video in videos:
+                video.write_bytes(b"x")
+
+            plan = qq_automation._plan_sized_file_batches(videos, max_bytes=10)
+
+        self.assertEqual(plan["total_bytes"], 3)
+        self.assertEqual([batch["file_count"] for batch in plan["batches"]], [3])
+        self.assertEqual(plan["batch_summaries"][0]["file_names"], ["0.mp4", "1.mp4", "2.mp4"])
+
+    def test_plan_sized_file_batches_splits_in_original_order(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sizes = [4, 4, 3, 2, 5]
+            videos = [Path(tmpdir) / f"{index}.mp4" for index in range(len(sizes))]
+            for video, size in zip(videos, sizes):
+                video.write_bytes(b"x" * size)
+
+            plan = qq_automation._plan_sized_file_batches(videos, max_bytes=8)
+
+        self.assertEqual(plan["total_bytes"], sum(sizes))
+        self.assertEqual([batch["file_count"] for batch in plan["batches"]], [2, 2, 1])
+        self.assertEqual([(batch["start_file_index"], batch["end_file_index"]) for batch in plan["batches"]], [(1, 2), (3, 4), (5, 5)])
+        self.assertEqual([batch["total_bytes"] for batch in plan["batches"]], [8, 5, 5])
+
+    def test_plan_sized_file_batches_rejects_single_oversized_video(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / "a.mp4", Path(tmpdir) / "b.mp4"]
+            videos[0].write_bytes(b"x" * 3)
+            videos[1].write_bytes(b"x" * 9)
+
+            with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                qq_automation._plan_sized_file_batches(videos, max_bytes=8)
+
+        self.assertEqual(raised.exception.details["failed_file"], str(videos[1]))
+        self.assertEqual(raised.exception.details["failed_file_index"], 2)
+        self.assertEqual(raised.exception.details["oversized_file_bytes"], 9)
+
+    def test_finder_bulk_single_folder_copies_once_and_sends_once(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / f"{index}.mp4" for index in range(3)]
+            for video in videos:
+                video.write_bytes(b"video")
+            copied_groups: list[tuple[Path, list[str]]] = []
+            hotkeys: list[tuple[str, ...]] = []
+
+            with (
+                patch.object(
+                    qq_automation,
+                    "_copy_finder_files_to_clipboard",
+                    side_effect=lambda parent, files: copied_groups.append((parent, [path.name for path in files])),
+                ),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey", side_effect=lambda *keys: hotkeys.append(tuple(keys))),
+                patch.object(qq_automation, "_verify_qq_pending_files", return_value=3),
+                patch.object(qq_automation, "_confirm_qq_file_send"),
+                patch.object(qq_automation, "_write_qq_send_log"),
+                patch.object(qq_automation.time, "sleep"),
+            ):
+                result = qq_automation._send_files_via_finder_bulk(videos, package_id="pkg-bulk")
+
+        self.assertEqual(copied_groups, [(Path(tmpdir), ["0.mp4", "1.mp4", "2.mp4"])])
+        self.assertEqual(hotkeys, [("command", "v")])
+        self.assertEqual(result["qq_confirmed_file_count"], 3)
+        self.assertEqual(result["qq_selected_file_count"], 3)
+
+    def test_finder_bulk_cross_folder_pastes_each_folder_but_sends_once(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            first_dir = Path(tmpdir) / "a"
+            second_dir = Path(tmpdir) / "b"
+            first_dir.mkdir()
+            second_dir.mkdir()
+            videos = [first_dir / "1.mp4", second_dir / "2.mp4", first_dir / "3.mp4"]
+            for video in videos:
+                video.write_bytes(b"video")
+            copied_groups: list[list[str]] = []
+            confirm_send = Mock()
+
+            with (
+                patch.object(
+                    qq_automation,
+                    "_copy_finder_files_to_clipboard",
+                    side_effect=lambda _parent, files: copied_groups.append([path.name for path in files]),
+                ),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(qq_automation, "_verify_qq_pending_files", return_value=3),
+                patch.object(qq_automation, "_confirm_qq_file_send", confirm_send),
+                patch.object(qq_automation, "_write_qq_send_log"),
+                patch.object(qq_automation.time, "sleep"),
+            ):
+                qq_automation._send_files_via_finder_bulk(videos, package_id="pkg-bulk")
+
+        self.assertEqual(copied_groups, [["1.mp4", "3.mp4"], ["2.mp4"]])
+        confirm_send.assert_called_once_with(expected_file_count=3)
+
+    def test_finder_bulk_count_mismatch_stops_before_send(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / "a.mp4", Path(tmpdir) / "b.mp4"]
+            for video in videos:
+                video.write_bytes(b"video")
+            confirm_send = Mock()
+
+            with (
+                patch.object(qq_automation, "_copy_finder_files_to_clipboard"),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(qq_automation, "_verify_qq_pending_files", return_value=1),
+                patch.object(qq_automation, "_confirm_qq_file_send", confirm_send),
+                patch.object(qq_automation, "_write_qq_send_log"),
+                patch.object(qq_automation.time, "sleep"),
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._send_files_via_finder_bulk(videos, package_id="pkg-bulk")
+
+        confirm_send.assert_not_called()
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 1)
+        self.assertEqual(raised.exception.details["qq_send_method"], "nas-finder-bulk-v1")
+
+    def test_finder_bulk_confirmation_error_keeps_finder_diagnostics(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / "a.mp4", Path(tmpdir) / "b.mp4"]
+            for video in videos:
+                video.write_bytes(b"video")
+
+            with (
+                patch.object(qq_automation, "_copy_finder_files_to_clipboard"),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(
+                    qq_automation,
+                    "_verify_qq_pending_files",
+                    side_effect=qq_automation.QQAutomationError(
+                        "OCR failed",
+                        expected_file_count=2,
+                        confirmed_file_count=0,
+                        visible_text="",
+                    ),
+                ),
+                patch.object(qq_automation, "_confirm_qq_file_send"),
+                patch.object(qq_automation, "_write_qq_send_log"),
+                patch.object(qq_automation.time, "sleep"),
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._send_files_via_finder_bulk(videos, package_id="pkg-bulk")
+
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 0)
+        self.assertEqual(raised.exception.details["qq_send_method"], "nas-finder-bulk-v1")
+        self.assertEqual(raised.exception.details["qq_selected_file_count"], 2)
+        self.assertEqual(raised.exception.details["qq_source_dirs"], [tmpdir])
+        self.assertIn("屏幕录制/辅助功能权限", str(raised.exception))
+
+    def test_verify_pending_files_uses_accessibility_send_button_count(self) -> None:
+        import app.qq_automation as qq_automation
+
+        videos = [Path(f"/tmp/{index}.mp4") for index in range(8)]
+
+        with (
+            patch.object(
+                qq_automation,
+                "_read_qq_pending_file_confirmation_sources",
+                return_value={
+                    "status_region": "",
+                    "accessibility_buttons": "取消\n发送(8)",
+                    "accessibility_text": "",
+                    "full_screen": "",
+                },
+            ),
+            patch.object(qq_automation, "_write_qq_send_log"),
+            patch.object(qq_automation.time, "time", side_effect=[0.0, 1.0]),
+            patch.object(qq_automation.time, "sleep"),
+        ):
+            confirmed_count = qq_automation._verify_qq_pending_files(videos, package_id="pkg-bulk")
+
+        self.assertEqual(confirmed_count, 8)
+
+    def test_verify_pending_files_uses_status_region_file_names(self) -> None:
+        import app.qq_automation as qq_automation
+
+        videos = [Path("/tmp/a.mp4"), Path("/tmp/b.mp4")]
+
+        with (
+            patch.object(
+                qq_automation,
+                "_read_qq_pending_file_confirmation_sources",
+                return_value={
+                    "status_region": "a.mp4\nb.mp4",
+                    "accessibility_buttons": "",
+                    "accessibility_text": "",
+                    "full_screen": "",
+                },
+            ),
+            patch.object(qq_automation, "_write_qq_send_log"),
+            patch.object(qq_automation.time, "time", side_effect=[0.0, 1.0]),
+            patch.object(qq_automation.time, "sleep"),
+        ):
+            confirmed_count = qq_automation._verify_qq_pending_files(videos, package_id="pkg-bulk")
+
+        self.assertEqual(confirmed_count, 2)
+
+    def test_verify_pending_files_does_not_sum_names_across_sources(self) -> None:
+        import app.qq_automation as qq_automation
+
+        videos = [Path("/tmp/a.mp4"), Path("/tmp/b.mp4")]
+
+        with (
+            patch.object(
+                qq_automation,
+                "_read_qq_pending_file_confirmation_sources",
+                return_value={
+                    "status_region": "a.mp4",
+                    "accessibility_buttons": "",
+                    "accessibility_text": "b.mp4",
+                    "full_screen": "",
+                },
+            ),
+            patch.object(qq_automation, "_write_qq_send_log"),
+            patch.object(qq_automation.time, "time", side_effect=[0.0, 1.0, 9.0]),
+            patch.object(qq_automation.time, "sleep"),
+        ):
+            with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                qq_automation._verify_qq_pending_files(videos, package_id="pkg-bulk")
+
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 1)
+
+    def test_finder_copy_uses_full_posix_file_aliases(self) -> None:
+        import app.qq_automation as qq_automation
+
+        scripts: list[str] = []
+
+        def fake_run(command, **_kwargs):
+            scripts.append(command[-1])
+            result = Mock()
+            result.stdout = "ok\n"
+            return result
+
+        files = [
+            Path("/Volumes/摇杆驱动装置/新2025/1 - 25年3月之前/1094395519360870992.MP4"),
+            Path("/Volumes/摇杆驱动装置/新2025/1 - 25年3月之前/289101273181679245.mp4"),
+        ]
+
+        with patch.object(qq_automation.subprocess, "run", side_effect=fake_run):
+            qq_automation._copy_finder_files_to_clipboard(files[0].parent, files)
+
+        script = scripts[0]
+        self.assertIn('POSIX file "/Volumes/摇杆驱动装置/新2025/1 - 25年3月之前/1094395519360870992.MP4"', script)
+        self.assertIn('POSIX file "/Volumes/摇杆驱动装置/新2025/1 - 25年3月之前/289101273181679245.mp4"', script)
+        self.assertNotIn("file (expectedName as text) of targetFolder", script)
 
     def test_create_file_staging_dir_links_every_video(self) -> None:
         import app.qq_automation as qq_automation
@@ -484,6 +865,419 @@ class QQAutomationTests(unittest.TestCase):
             self.assertEqual(Path(result["qq_staging_files"][0]).resolve(), first_video.resolve())
             self.assertTrue(Path(result["qq_staging_files"][1]).is_symlink())
             self.assertEqual(Path(result["qq_staging_files"][1]).resolve(), second_video.resolve())
+
+    def test_copy_file_to_clipboard_writes_and_verifies_single_file_url(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_path = Path("/Volumes/摇杆驱动装置/新2025/a.mp4")
+        fake_pasteboard = Mock()
+        fake_file_url = Mock()
+
+        with (
+            patch.object(qq_automation, "_general_pasteboard", return_value=fake_pasteboard),
+            patch.object(qq_automation, "_file_url_for_path", return_value=fake_file_url),
+            patch.object(qq_automation, "_read_file_url_paths_from_pasteboard", return_value=[str(video_path)]),
+        ):
+            qq_automation._copy_file_to_clipboard(video_path)
+
+        fake_pasteboard.clearContents.assert_called_once()
+        fake_pasteboard.writeObjects_.assert_called_once_with([fake_file_url])
+
+    def test_copy_file_to_clipboard_rejects_mismatched_pasteboard_path(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_path = Path("/Volumes/摇杆驱动装置/新2025/a.mp4")
+        fake_pasteboard = Mock()
+        fake_file_url = Mock()
+
+        with (
+            patch.object(qq_automation, "_general_pasteboard", return_value=fake_pasteboard),
+            patch.object(qq_automation, "_file_url_for_path", return_value=fake_file_url),
+            patch.object(qq_automation, "_read_file_url_paths_from_pasteboard", return_value=["/tmp/other.mp4"]),
+        ):
+            with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                qq_automation._copy_file_to_clipboard(video_path)
+
+        self.assertEqual(raised.exception.details["failed_file"], str(video_path))
+        self.assertEqual(raised.exception.details["pasteboard_paths"], ["/tmp/other.mp4"])
+
+    def test_copy_file_to_clipboard_rejects_pasteboard_write_failure(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_path = Path("/Volumes/摇杆驱动装置/新2025/a.mp4")
+        fake_pasteboard = Mock()
+        fake_pasteboard.writeObjects_.return_value = False
+
+        with (
+            patch.object(qq_automation, "_general_pasteboard", return_value=fake_pasteboard),
+            patch.object(qq_automation, "_file_url_for_path", return_value=Mock()),
+        ):
+            with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                qq_automation._copy_file_to_clipboard(video_path)
+
+        self.assertEqual(raised.exception.details["failed_file"], str(video_path))
+        self.assertEqual(raised.exception.details["pasteboard_paths"], [])
+
+    def test_copy_files_to_clipboard_writes_and_verifies_file_urls_in_order(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_paths = [
+            Path("/Volumes/摇杆驱动装置/新2025/a.mp4"),
+            Path("/Volumes/摇杆驱动装置/新2025/b.mp4"),
+        ]
+        fake_pasteboard = Mock()
+        fake_file_urls = [Mock(), Mock()]
+
+        with (
+            patch.object(qq_automation, "_general_pasteboard", return_value=fake_pasteboard),
+            patch.object(qq_automation, "_file_url_for_path", side_effect=fake_file_urls),
+            patch.object(qq_automation, "_read_file_url_paths_from_pasteboard", return_value=[str(path) for path in video_paths]),
+        ):
+            qq_automation._copy_files_to_clipboard(video_paths)
+
+        fake_pasteboard.clearContents.assert_called_once()
+        fake_pasteboard.writeObjects_.assert_called_once_with(fake_file_urls)
+
+    def test_copy_files_to_clipboard_rejects_mismatched_file_url_order(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_paths = [
+            Path("/Volumes/摇杆驱动装置/新2025/a.mp4"),
+            Path("/Volumes/摇杆驱动装置/新2025/b.mp4"),
+        ]
+        fake_pasteboard = Mock()
+
+        with (
+            patch.object(qq_automation, "_general_pasteboard", return_value=fake_pasteboard),
+            patch.object(qq_automation, "_file_url_for_path", side_effect=[Mock(), Mock()]),
+            patch.object(qq_automation, "_read_file_url_paths_from_pasteboard", return_value=[str(video_paths[1]), str(video_paths[0])]),
+        ):
+            with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                qq_automation._copy_files_to_clipboard(video_paths)
+
+        self.assertEqual(raised.exception.details["failed_file"], str(video_paths[0]))
+        self.assertEqual(raised.exception.details["expected_pasteboard_paths"], [str(path) for path in video_paths])
+        self.assertEqual(raised.exception.details["pasteboard_paths"], [str(video_paths[1]), str(video_paths[0])])
+
+    def test_send_files_via_chat_box_sends_each_video_in_order(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / f"{name}.mp4" for name in ("a", "b", "c")]
+            for video in videos:
+                video.write_bytes(b"video")
+            sent_files: list[str] = []
+
+            with (
+                patch.object(qq_automation, "_copy_file_to_clipboard", side_effect=lambda path: sent_files.append(path.name)),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(qq_automation, "_wait_for_single_file_ready"),
+                patch.object(qq_automation, "_assert_no_qq_file_send_error"),
+                patch.object(qq_automation, "_send_prepared_message_now"),
+                patch.object(qq_automation, "_wait_for_single_file_sent"),
+                patch.object(qq_automation, "_write_qq_send_log"),
+            ):
+                result = qq_automation._send_files_via_chat_box_one_by_one(videos, package_id="pkg-chatbox")
+
+        self.assertEqual(sent_files, ["a.mp4", "b.mp4", "c.mp4"])
+        self.assertEqual(result["qq_confirmed_file_count"], 3)
+        self.assertEqual(result["qq_send_method"], "nas-file-url-sequential-v1")
+        self.assertEqual(result["qq_selected_file_count"], 3)
+        self.assertEqual(result["qq_source_dirs"], [tmpdir])
+
+    def test_send_files_via_chat_box_clipboard_failure_stops_before_paste(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / "a.mp4", Path(tmpdir) / "b.mp4"]
+            for video in videos:
+                video.write_bytes(b"video")
+            focus_chat = Mock()
+            hotkey = Mock()
+
+            with (
+                patch.object(
+                    qq_automation,
+                    "_copy_file_to_clipboard",
+                    side_effect=qq_automation.QQAutomationError(
+                        "bad pasteboard",
+                        failed_file=str(videos[0]),
+                        pasteboard_paths=[],
+                    ),
+                ),
+                patch.object(qq_automation, "_focus_qq_chat_input", focus_chat),
+                patch.object(qq_automation.pyautogui, "hotkey", hotkey),
+                patch.object(qq_automation, "_write_qq_send_log"),
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._send_files_via_chat_box_one_by_one(videos, package_id="pkg-clip")
+
+        focus_chat.assert_not_called()
+        hotkey.assert_not_called()
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 0)
+        self.assertEqual(raised.exception.details["failed_file_index"], 1)
+        self.assertEqual(raised.exception.details["qq_send_method"], "nas-file-url-sequential-v1")
+
+    def test_send_files_via_chat_box_second_video_failure_records_sent_count(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / "a.mp4", Path(tmpdir) / "b.mp4"]
+            for video in videos:
+                video.write_bytes(b"video")
+
+            def fake_copy(video_path: Path) -> None:
+                if video_path.name == "b.mp4":
+                    raise qq_automation.QQAutomationError("bad pasteboard", pasteboard_paths=[])
+
+            with (
+                patch.object(qq_automation, "_copy_file_to_clipboard", side_effect=fake_copy),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(qq_automation, "_wait_for_single_file_ready"),
+                patch.object(qq_automation, "_assert_no_qq_file_send_error"),
+                patch.object(qq_automation, "_send_prepared_message_now"),
+                patch.object(qq_automation, "_wait_for_single_file_sent"),
+                patch.object(qq_automation, "_write_qq_send_log"),
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._send_files_via_chat_box_one_by_one(videos, package_id="pkg-clip")
+
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 1)
+        self.assertEqual(raised.exception.details["failed_file_index"], 2)
+        self.assertEqual(raised.exception.details["qq_selected_file_count"], 2)
+
+    def test_send_files_via_chat_box_sized_batches_sends_batches_in_order(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sizes = [4, 4, 4, 4]
+            videos = [Path(tmpdir) / f"{index}.mp4" for index in range(len(sizes))]
+            for video, size in zip(videos, sizes):
+                video.write_bytes(b"x" * size)
+            sent_batches: list[list[str]] = []
+
+            with (
+                patch.object(qq_automation, "QQ_FILE_BATCH_MAX_BYTES", 8),
+                patch.object(qq_automation, "_copy_files_to_clipboard", side_effect=lambda paths: sent_batches.append([path.name for path in paths])),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(qq_automation, "_wait_for_file_batch_ready"),
+                patch.object(qq_automation, "_assert_no_qq_file_batch_send_error"),
+                patch.object(qq_automation, "_send_prepared_message_now"),
+                patch.object(qq_automation, "_wait_for_file_batch_sent"),
+                patch.object(qq_automation, "_write_qq_send_log"),
+            ):
+                result = qq_automation._send_files_via_chat_box_sized_batches(videos, package_id="pkg-sized")
+
+        self.assertEqual(sent_batches, [["0.mp4", "1.mp4"], ["2.mp4", "3.mp4"]])
+        self.assertEqual(result["qq_confirmed_file_count"], 4)
+        self.assertEqual(result["qq_send_method"], "nas-file-url-sized-batches-v1")
+        self.assertEqual(result["qq_file_batch_max_bytes"], 8)
+        self.assertEqual(result["qq_video_total_bytes"], 16)
+        self.assertEqual([batch["file_count"] for batch in result["qq_file_batches"]], [2, 2])
+
+    def test_send_files_via_chat_box_sized_batches_second_batch_flash_stops_send(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / f"{index}.mp4" for index in range(4)]
+            for video in videos:
+                video.write_bytes(b"x" * 4)
+
+            def fake_wait_ready(paths: list[Path], **kwargs) -> None:
+                if [path.name for path in paths] == ["2.mp4", "3.mp4"]:
+                    raise qq_automation.QQAutomationError(
+                        "QQ 第 2 批视频发送出现闪传或异常提示，已停止后续发送和回写。",
+                        expected_file_count=4,
+                        confirmed_file_count=2,
+                        failed_file=str(paths[0]),
+                        failed_file_index=3,
+                        failed_batch_index=2,
+                    )
+
+            with (
+                patch.object(qq_automation, "QQ_FILE_BATCH_MAX_BYTES", 8),
+                patch.object(qq_automation, "_copy_files_to_clipboard"),
+                patch.object(qq_automation, "_focus_qq_chat_input"),
+                patch.object(qq_automation.pyautogui, "hotkey"),
+                patch.object(qq_automation, "_wait_for_file_batch_ready", side_effect=fake_wait_ready),
+                patch.object(qq_automation, "_assert_no_qq_file_batch_send_error"),
+                patch.object(qq_automation, "_send_prepared_message_now"),
+                patch.object(qq_automation, "_wait_for_file_batch_sent"),
+                patch.object(qq_automation, "_write_qq_send_log"),
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._send_files_via_chat_box_sized_batches(videos, package_id="pkg-sized")
+
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 2)
+        self.assertEqual(raised.exception.details["failed_batch_index"], 2)
+        self.assertEqual(raised.exception.details["failed_file_index"], 3)
+        self.assertEqual(raised.exception.details["qq_file_batch_max_bytes"], 8)
+        self.assertEqual([batch["file_count"] for batch in raised.exception.details["qq_file_batches"]], [2, 2])
+
+    def test_send_files_via_chat_box_sized_batches_oversized_file_stops_before_paste(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / "a.mp4", Path(tmpdir) / "b.mp4"]
+            videos[0].write_bytes(b"x" * 3)
+            videos[1].write_bytes(b"x" * 9)
+            copy_files = Mock()
+            focus_chat = Mock()
+
+            with (
+                patch.object(qq_automation, "QQ_FILE_BATCH_MAX_BYTES", 8),
+                patch.object(qq_automation, "_copy_files_to_clipboard", copy_files),
+                patch.object(qq_automation, "_focus_qq_chat_input", focus_chat),
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._send_files_via_chat_box_sized_batches(videos, package_id="pkg-sized")
+
+        copy_files.assert_not_called()
+        focus_chat.assert_not_called()
+        self.assertEqual(raised.exception.details["confirmed_file_count"], 0)
+        self.assertEqual(raised.exception.details["failed_file_index"], 2)
+        self.assertEqual(raised.exception.details["qq_selected_file_count"], 2)
+        self.assertEqual(raised.exception.details["qq_file_batch_max_bytes"], 8)
+
+    def test_chatbox_file_ready_ignores_old_resend_text_outside_current_file_status(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_path = Path("/tmp/current-video.mp4")
+        status_text = "旧文件.zip\n发送失败\n重新发送\ncurrent-video.mp4\n发送(1)"
+
+        with (
+            patch.object(qq_automation, "_read_qq_file_send_status_text", return_value=status_text),
+            patch.object(qq_automation, "_read_screen_text", return_value="current-video.mp4\n发送(1)"),
+            patch.object(qq_automation.time, "time", side_effect=[0.0, 1.0]),
+            patch.object(qq_automation.time, "sleep"),
+        ):
+            qq_automation._wait_for_single_file_ready(
+                video_path,
+                package_id="pkg-chatbox",
+                index=1,
+                expected_file_count=2,
+            )
+
+    def test_chatbox_file_resend_text_with_current_file_still_stops_send(self) -> None:
+        import app.qq_automation as qq_automation
+
+        video_path = Path("/tmp/current-video.mp4")
+
+        with (
+            patch.object(qq_automation, "_read_qq_file_send_status_text", return_value="current-video.mp4\n重新发送"),
+            patch.object(qq_automation, "_write_qq_send_log"),
+        ):
+            with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                qq_automation._wait_for_single_file_ready(
+                    video_path,
+                    package_id="pkg-chatbox",
+                    index=1,
+                    expected_file_count=2,
+                )
+
+        self.assertIn("第 1 个视频发送出现", str(raised.exception))
+        self.assertEqual(raised.exception.details["failed_file_index"], 1)
+
+    def test_chatbox_file_batch_detects_flash_transfer_modal(self) -> None:
+        import app.qq_automation as qq_automation
+
+        self.assertTrue(
+            qq_automation._qq_text_has_file_batch_send_error(
+                "发送给 大明同学\n文件总大小超过2GB，为你转为闪传发送。\n闪传发送",
+                expected_names=["a.mp4", "b.mp4"],
+            )
+        )
+
+    def test_chatbox_file_batch_ignores_old_resend_outside_current_files(self) -> None:
+        import app.qq_automation as qq_automation
+
+        self.assertFalse(
+            qq_automation._qq_text_has_file_batch_send_error(
+                "old.zip\n发送失败\n重新发送\ncurrent-a.mp4\ncurrent-b.mp4\n发送(2)",
+                expected_names=["current-a.mp4", "current-b.mp4"],
+            )
+        )
+
+    def test_finder_bulk_send_error_stops_before_text_and_callback(self) -> None:
+        import app.main as main
+        import app.qq_automation as qq_automation
+        from app.models import QQSendPayload
+        from app.qq_automation import QQAutomationError
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            first_video = Path(tmpdir) / "a.mp4"
+            second_video = Path(tmpdir) / "b.mp4"
+            first_video.write_bytes(b"a")
+            second_video.write_bytes(b"b")
+            package_data = {
+                "package_id": "pkg-flash",
+                "customer_id": 30,
+                "qq_number": "30030",
+                "task_date": "2026-05-14",
+                "local_status": "待发送",
+                "videos": [
+                    {"video_id": 1, "source_file_path": str(first_video)},
+                    {"video_id": 2, "source_file_path": str(second_video)},
+                ],
+            }
+            saved_packages: list[dict] = []
+            callback = Mock()
+            paste_text = Mock()
+            send_text = Mock()
+
+            def fake_save(_package_id: str, updated: dict) -> None:
+                saved_packages.append(dict(updated))
+
+            with (
+                patch.object(main, "load_today_package", return_value=dict(package_data)),
+                patch.object(main, "save_today_package", side_effect=fake_save),
+                patch.object(main, "_post_package_callback", callback),
+                patch.object(qq_automation, "_longmao_vpn_disabled_for_qq_send"),
+                patch.object(qq_automation, "activate_qq"),
+                patch.object(
+                    qq_automation,
+                    "_open_and_confirm_target_contact",
+                    return_value={
+                        "target_qq_number": "30030",
+                        "qq_target_confirmed": True,
+                        "qq_target_customer_name": "",
+                        "qq_target_confirmation_text": "30030",
+                        "qq_target_confirmation_source": "test",
+                    },
+                ),
+                patch.object(
+                    qq_automation,
+                    "_send_files_via_chat_box_sized_batches",
+                    side_effect=QQAutomationError(
+                        "QQ 没有确认挂载全部视频：应挂载 2 个，识别到 1 个。",
+                        expected_file_count=2,
+                        confirmed_file_count=1,
+                        qq_send_method="nas-file-url-sized-batches-v1",
+                        qq_source_dirs=[tmpdir],
+                        qq_selected_file_count=2,
+                    ),
+                ),
+                patch.object(qq_automation, "_paste_text", paste_text),
+                patch.object(qq_automation, "_send_prepared_message_now", send_text),
+                patch.object(qq_automation, "_write_qq_send_log"),
+            ):
+                with self.assertRaises(main.HTTPException) as raised:
+                    main.send_package_qq(
+                        "pkg-flash",
+                        QQSendPayload(confirm=True, final_message_text="hello", note="test"),
+                    )
+
+        self.assertEqual(raised.exception.status_code, 400)
+        callback.assert_not_called()
+        paste_text.assert_not_called()
+        send_text.assert_not_called()
+        self.assertEqual(saved_packages[-1]["qq_send_status"], "发送失败")
+        self.assertEqual(saved_packages[-1]["qq_expected_file_count"], 2)
+        self.assertEqual(saved_packages[-1]["qq_confirmed_file_count"], 1)
+        self.assertEqual(saved_packages[-1]["qq_send_method"], "nas-file-url-sized-batches-v1")
 
     def test_attach_and_send_stops_before_text_when_only_one_video_confirmed(self) -> None:
         import app.qq_automation as qq_automation
@@ -519,7 +1313,7 @@ class QQAutomationTests(unittest.TestCase):
                 ),
                 patch.object(
                     qq_automation,
-                    "_attach_and_send_files",
+                    "_send_files_via_chat_box_sized_batches",
                     side_effect=QQAutomationError(
                         "只确认到 1 个视频",
                         expected_file_count=2,
@@ -594,17 +1388,20 @@ class QQAutomationTests(unittest.TestCase):
             "confirmation_text": "联系人\n大明同学（1057850460）\n来自：我的好友",
         }
         clicks: list[tuple[int, int]] = []
+        pressed: list[str] = []
         wait_calls: list[str] = []
 
-        def fake_wait(_target_digits, _window):
+        def fake_wait(_target_digits, _window, timeout=5.0):
             wait_calls.append("wait")
-            if len(wait_calls) == 1:
+            if len(wait_calls) <= 2:
                 raise qq_automation.QQAutomationError("still open")
 
         with (
             patch.object(qq_automation, "_click_target_search_result_by_accessibility", return_value="大明同学（1057850460）"),
             patch.object(qq_automation, "_wait_until_search_result_closed", side_effect=fake_wait),
             patch.object(qq_automation.pyautogui, "click", side_effect=lambda x, y: clicks.append((x, y))),
+            patch.object(qq_automation.pyautogui, "press", side_effect=lambda key: pressed.append(key)),
+            patch.object(qq_automation.pyautogui, "doubleClick"),
             patch.object(qq_automation, "_write_qq_send_log"),
             patch.object(qq_automation.time, "sleep"),
         ):
@@ -615,9 +1412,65 @@ class QQAutomationTests(unittest.TestCase):
                 "pkg-search",
             )
 
-        self.assertEqual(result["click_method"], "coordinate_search_result")
-        self.assertEqual(clicks, [(190, 205)])
-        self.assertEqual(wait_calls, ["wait", "wait"])
+        self.assertEqual(result["click_method"], "coordinate_search_result_enter")
+        self.assertEqual(clicks, [(135, 173)])
+        self.assertEqual(pressed, ["enter"])
+        self.assertEqual(wait_calls, ["wait", "wait", "wait"])
+
+    def test_click_confirmed_target_result_double_clicks_raw_point_as_last_fallback(self) -> None:
+        import app.qq_automation as qq_automation
+
+        window = {"x": 0, "y": 0, "width": 1200, "height": 800}
+        search_match = {
+            "center_x": 190,
+            "center_y": 205,
+            "confirmation_text": "联系人\n大明同学（1057850460）\n来自：我的好友",
+        }
+        clicks: list[tuple[int, int]] = []
+        double_clicks: list[tuple[int, int]] = []
+        wait_calls: list[str] = []
+
+        def fake_wait(_target_digits, _window, timeout=5.0):
+            wait_calls.append("wait")
+            if len(wait_calls) <= 2:
+                raise qq_automation.QQAutomationError("still open")
+
+        with (
+            patch.object(qq_automation, "_click_target_search_result_by_accessibility", return_value=""),
+            patch.object(qq_automation, "_wait_until_search_result_closed", side_effect=fake_wait),
+            patch.object(qq_automation.pyautogui, "click", side_effect=lambda x, y: clicks.append((x, y))),
+            patch.object(qq_automation.pyautogui, "press"),
+            patch.object(qq_automation.pyautogui, "doubleClick", side_effect=lambda x, y: double_clicks.append((x, y))),
+            patch.object(qq_automation, "_write_qq_send_log"),
+            patch.object(qq_automation.time, "sleep"),
+        ):
+            result = qq_automation._click_confirmed_target_search_result(
+                "1057850460",
+                search_match,
+                window,
+                "pkg-search",
+            )
+
+        self.assertEqual(result["click_method"], "coordinate_search_result_double_click")
+        self.assertEqual(clicks, [(135, 173)])
+        self.assertEqual(double_clicks, [(135, 205)])
+        self.assertEqual(wait_calls, ["wait", "wait", "wait"])
+
+    def test_search_result_click_point_does_not_move_into_search_input(self) -> None:
+        import app.qq_automation as qq_automation
+
+        window = {"x": 0, "y": 20, "width": 1200, "height": 800}
+        search_match = {"center_x": 190, "center_y": 135}
+
+        click_point = qq_automation._search_result_click_point(search_match, window)
+
+        self.assertEqual(click_point["x"], 135)
+        self.assertEqual(click_point["text_x"], 190)
+        self.assertEqual(click_point["raw_y"], 135)
+        self.assertEqual(click_point["text_y"], 120)
+        self.assertEqual(click_point["y_offset"], 32)
+        self.assertEqual(click_point["min_y"], 120)
+        self.assertEqual(click_point["y"], 120)
 
     def test_longmao_vpn_context_disconnects_and_restores_connected_state(self) -> None:
         import app.qq_automation as qq_automation

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import objc
+import AppKit
 import pyautogui
 import pyperclip
 import Quartz
@@ -34,6 +35,15 @@ LONGMAO_VPN_PROCESS_MARKERS = (
     "/Applications/龙猫云机场.app/",
     LONGMAO_VPN_CORE_PROCESS_MARKER,
 )
+QQ_SEARCH_RESULT_CLICK_Y_OFFSET = 32
+QQ_SEARCH_RESULT_MIN_Y_FROM_WINDOW_TOP = 100
+QQ_SEARCH_RESULT_CARD_CLICK_X_FROM_WINDOW_LEFT = 135
+QQ_FILE_SEND_ERROR_MARKERS = ("闪送", "发送异常", "发送失败", "重新发送")
+QQ_FILE_SEND_FLASH_MARKERS = ("闪传", "闪传发送", "文件总大小超过", "转为闪传", "闪送")
+QQ_FILE_BATCH_MAX_BYTES = 1_900_000_000
+QQ_SEND_METHOD_NAS_FINDER_BULK = "nas-finder-bulk-v1"
+QQ_SEND_METHOD_NAS_FILE_URL_SEQUENTIAL = "nas-file-url-sequential-v1"
+QQ_SEND_METHOD_NAS_FILE_URL_SIZED_BATCHES = "nas-file-url-sized-batches-v1"
 
 
 def resolve_video_path(task_data: dict[str, Any]) -> Path:
@@ -162,11 +172,10 @@ def prepare_and_send_qq_package(package_data: dict[str, Any], final_message_text
     with _longmao_vpn_disabled_for_qq_send(package_id):
         activate_qq()
         target_confirmation = _open_and_confirm_target_contact(target_qq_number, customer_name=customer_name, package_id=package_id)
-        attach_result = _attach_and_send_files(
+        attach_result = _send_files_via_chat_box_sized_batches(
             [Path(video["resolved_video_path"]) for video in resolved_videos],
             package_id=package_id,
         )
-        resolved_videos = _with_staging_paths(resolved_videos, attach_result["qq_staging_files"])
         _paste_text(final_message_text)
         _send_prepared_message_now()
     _write_qq_send_log(
@@ -188,10 +197,14 @@ def prepare_and_send_qq_package(package_data: dict[str, Any], final_message_text
         "sent_video_ids": _ids_from_resolved_videos(resolved_videos, "video_id"),
         "task_ids": _ids_from_resolved_videos(resolved_videos, "task_id"),
         "qq_send_status": "已发送",
+        "qq_send_method": attach_result["qq_send_method"],
         "qq_expected_file_count": len(resolved_videos),
         "qq_confirmed_file_count": attach_result["qq_confirmed_file_count"],
-        "qq_staging_dir": attach_result["qq_staging_dir"],
-        "qq_staging_file_count": attach_result["qq_staging_file_count"],
+        "qq_source_dirs": attach_result["qq_source_dirs"],
+        "qq_selected_file_count": attach_result["qq_selected_file_count"],
+        "qq_file_batch_max_bytes": attach_result.get("qq_file_batch_max_bytes"),
+        "qq_video_total_bytes": attach_result.get("qq_video_total_bytes"),
+        "qq_file_batches": attach_result.get("qq_file_batches", []),
     }
 
 
@@ -646,8 +659,12 @@ def _click_confirmed_target_search_result(
 ) -> dict[str, str]:
     clicked_name = _click_target_search_result_by_accessibility(target_digits)
     if _extract_confirmed_target_digits(clicked_name, target_digits) == target_digits:
-        try:
-            _wait_until_search_result_closed(target_digits, window)
+        if _wait_until_search_result_closed_after_click(
+            target_digits,
+            window,
+            package_id,
+            "accessibility_search_result",
+        ):
             _write_qq_send_log(
                 package_id,
                 "confirm_target_clicked",
@@ -659,26 +676,102 @@ def _click_confirmed_target_search_result(
                 "clicked_name": clicked_name,
                 "click_method": "accessibility_search_result",
             }
-        except QQAutomationError:
-            pass
 
-    pyautogui.click(search_match["center_x"], search_match["center_y"])
+    click_point = _search_result_click_point(search_match, window)
+    pyautogui.click(click_point["x"], click_point["y"])
+    time.sleep(0.4)
+    clicked_text = search_match.get("confirmation_text", "")
+    click_fields = {
+        "clicked_name": clicked_text[:120],
+        "click_source": search_match.get("source", ""),
+        "click_x": click_point["x"],
+        "click_y": click_point["y"],
+        "raw_click_x": click_point["raw_x"],
+        "raw_click_y": click_point["raw_y"],
+        "text_click_x": click_point["text_x"],
+        "text_click_y": click_point["text_y"],
+        "click_y_offset": click_point["y_offset"],
+        "min_click_y": click_point["min_y"],
+    }
+    if _wait_until_search_result_closed_after_click(target_digits, window, package_id, "coordinate_search_result"):
+        _write_qq_send_log(
+            package_id,
+            "confirm_target_clicked",
+            target_qq_number=target_digits,
+            click_method="coordinate_search_result",
+            **click_fields,
+        )
+        return {
+            "clicked_name": clicked_text,
+            "click_method": "coordinate_search_result",
+        }
+
+    pyautogui.press("enter")
+    time.sleep(0.5)
+    if _wait_until_search_result_closed_after_click(target_digits, window, package_id, "coordinate_search_result_enter"):
+        _write_qq_send_log(
+            package_id,
+            "confirm_target_clicked",
+            target_qq_number=target_digits,
+            click_method="coordinate_search_result_enter",
+            **click_fields,
+        )
+        return {
+            "clicked_name": clicked_text,
+            "click_method": "coordinate_search_result_enter",
+        }
+
+    pyautogui.doubleClick(click_point["x"], click_point["raw_y"])
     time.sleep(0.8)
     _wait_until_search_result_closed(target_digits, window)
-    clicked_text = search_match.get("confirmation_text", "")
     _write_qq_send_log(
         package_id,
         "confirm_target_clicked",
         target_qq_number=target_digits,
-        click_method="coordinate_search_result",
-        clicked_name=clicked_text[:120],
-        click_source=search_match.get("source", ""),
-        click_x=search_match["center_x"],
-        click_y=search_match["center_y"],
+        click_method="coordinate_search_result_double_click",
+        **click_fields,
     )
     return {
         "clicked_name": clicked_text,
-        "click_method": "coordinate_search_result",
+        "click_method": "coordinate_search_result_double_click",
+    }
+
+
+def _wait_until_search_result_closed_after_click(
+    target_digits: str,
+    window: dict[str, int],
+    package_id: str,
+    click_method: str,
+) -> bool:
+    try:
+        _wait_until_search_result_closed(target_digits, window, timeout=1.2)
+    except QQAutomationError as exc:
+        _write_qq_send_log(
+            package_id,
+            "confirm_target_click_still_open",
+            target_qq_number=target_digits,
+            click_method=click_method,
+            error=str(exc)[:240],
+        )
+        return False
+    return True
+
+
+def _search_result_click_point(search_match: dict[str, Any], window: dict[str, int]) -> dict[str, int]:
+    raw_x = int(search_match["center_x"])
+    raw_y = int(search_match["center_y"])
+    min_y = int(window["y"] + QQ_SEARCH_RESULT_MIN_Y_FROM_WINDOW_TOP)
+    text_y = max(raw_y - QQ_SEARCH_RESULT_CLICK_Y_OFFSET, min_y)
+    card_x = int(window["x"] + QQ_SEARCH_RESULT_CARD_CLICK_X_FROM_WINDOW_LEFT)
+    return {
+        "x": card_x,
+        "y": text_y,
+        "raw_x": raw_x,
+        "raw_y": raw_y,
+        "text_x": raw_x,
+        "text_y": text_y,
+        "y_offset": QQ_SEARCH_RESULT_CLICK_Y_OFFSET,
+        "min_y": min_y,
     }
 
 
@@ -790,8 +883,12 @@ end isUsableSearchResult
     }
 
 
-def _wait_until_search_result_closed(target_digits: str, window: dict[str, int]) -> None:
-    deadline = time.time() + 5.0
+def _wait_until_search_result_closed(
+    target_digits: str,
+    window: dict[str, int],
+    timeout: float = 5.0,
+) -> None:
+    deadline = time.time() + timeout
     region = _qq_search_results_region(window)
     last_text = ""
     popup_markers = ("联系人", "聊天记录", "进入综合搜索", "查找用户", "来自：")
@@ -985,6 +1082,955 @@ def _attach_and_send_files(video_paths: list[Path], *, package_id: str = "") -> 
     return attach_result
 
 
+def _send_files_via_finder_bulk(video_paths: list[Path], *, package_id: str = "") -> dict[str, Any]:
+    if not video_paths:
+        raise QQAutomationError("没有可发送的视频文件")
+
+    _ensure_video_paths_ready(video_paths, send_method=QQ_SEND_METHOD_NAS_FINDER_BULK)
+    groups = _group_video_paths_by_parent(video_paths)
+    source_dirs = [str(group["parent"]) for group in groups]
+    selected_file_count = sum(len(group["files"]) for group in groups)
+    _write_qq_send_log(
+        package_id,
+        "finder_bulk_send_start",
+        expected_file_count=len(video_paths),
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+    )
+
+    for group in groups:
+        _copy_finder_files_to_clipboard(group["parent"], group["files"])
+        _focus_qq_chat_input()
+        pyautogui.hotkey("command", "v")
+        time.sleep(max(1.0, len(group["files"]) * 0.25))
+        _write_qq_send_log(
+            package_id,
+            "finder_bulk_group_pasted",
+            source_dir=str(group["parent"]),
+            file_count=len(group["files"]),
+            file_names=[path.name for path in group["files"]],
+        )
+
+    expected_file_count = len(video_paths)
+    try:
+        confirmed_file_count = _verify_qq_pending_files(video_paths, package_id=package_id)
+    except QQAutomationError as exc:
+        confirmed_file_count = _int_detail(exc.details.get("confirmed_file_count"), default=0)
+        _write_qq_send_log(
+            package_id,
+            "finder_bulk_confirm_failed",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=confirmed_file_count,
+            selected_file_count=selected_file_count,
+            source_dirs=source_dirs,
+            visible_text=str(exc.details.get("visible_text") or "")[:300],
+        )
+        raise QQAutomationError(
+            f"QQ 没有确认挂载全部视频：应挂载 {expected_file_count} 个，识别到 {confirmed_file_count} 个。"
+            "已停止发送话术和回写 Windows，请检查 QQ 聊天框是否出现文件发送确认、"
+            "macOS 屏幕录制/辅助功能权限，或 Finder 粘贴到 QQ 是否被拦截。",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=confirmed_file_count,
+            qq_send_method=QQ_SEND_METHOD_NAS_FINDER_BULK,
+            qq_source_dirs=source_dirs,
+            qq_selected_file_count=selected_file_count,
+            visible_text=str(exc.details.get("visible_text") or "")[:300],
+        ) from exc
+    if confirmed_file_count != expected_file_count:
+        _write_qq_send_log(
+            package_id,
+            "finder_bulk_confirm_count_mismatch",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=confirmed_file_count,
+            selected_file_count=selected_file_count,
+            source_dirs=source_dirs,
+        )
+        raise QQAutomationError(
+            f"QQ 没有确认挂载全部视频：应挂载 {expected_file_count} 个，识别到 {confirmed_file_count} 个。"
+            "已停止发送话术和回写 Windows，请检查 NAS 挂载、Finder 文件选择或 QQ 粘贴状态。",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=confirmed_file_count,
+            qq_send_method=QQ_SEND_METHOD_NAS_FINDER_BULK,
+            qq_source_dirs=source_dirs,
+            qq_selected_file_count=selected_file_count,
+        )
+
+    _confirm_qq_file_send(expected_file_count=expected_file_count)
+    _write_qq_send_log(
+        package_id,
+        "finder_bulk_send_complete",
+        expected_file_count=expected_file_count,
+        confirmed_file_count=confirmed_file_count,
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+    )
+    return {
+        "qq_send_method": QQ_SEND_METHOD_NAS_FINDER_BULK,
+        "qq_confirmed_file_count": confirmed_file_count,
+        "qq_source_dirs": source_dirs,
+        "qq_selected_file_count": selected_file_count,
+    }
+
+
+def _ensure_video_paths_ready(video_paths: list[Path], *, send_method: str) -> None:
+    for index, video_path in enumerate(video_paths, start=1):
+        try:
+            ensure_video_exists(video_path)
+        except QQAutomationError as exc:
+            raise QQAutomationError(
+                f"第 {index} 个视频无法从 NAS 读取，已停止发送: {video_path}",
+                expected_file_count=len(video_paths),
+                confirmed_file_count=0,
+                failed_file=str(video_path),
+                failed_file_index=index,
+                qq_send_method=send_method,
+            ) from exc
+
+
+def _int_detail(value: Any, *, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _group_video_paths_by_parent(video_paths: list[Path]) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any]] = []
+    group_by_parent: dict[Path, dict[str, Any]] = {}
+    for video_path in video_paths:
+        parent = video_path.parent
+        group = group_by_parent.get(parent)
+        if group is None:
+            group = {"parent": parent, "files": []}
+            group_by_parent[parent] = group
+            groups.append(group)
+        group["files"].append(video_path)
+    return groups
+
+
+def _source_dirs_from_video_paths(video_paths: list[Path]) -> list[str]:
+    source_dirs: list[str] = []
+    for video_path in video_paths:
+        source_dir = str(video_path.parent)
+        if source_dir not in source_dirs:
+            source_dirs.append(source_dir)
+    return source_dirs
+
+
+def _plan_sized_file_batches(
+    video_paths: list[Path],
+    *,
+    max_bytes: int | None = None,
+    send_method: str = QQ_SEND_METHOD_NAS_FILE_URL_SIZED_BATCHES,
+) -> dict[str, Any]:
+    max_bytes = QQ_FILE_BATCH_MAX_BYTES if max_bytes is None else max_bytes
+    if max_bytes <= 0:
+        raise QQAutomationError("QQ 文件分批大小上限必须大于 0", qq_send_method=send_method)
+
+    file_infos: list[dict[str, Any]] = []
+    total_bytes = 0
+    for index, video_path in enumerate(video_paths, start=1):
+        try:
+            size_bytes = int(video_path.stat().st_size)
+        except OSError as exc:
+            raise QQAutomationError(
+                f"无法读取第 {index} 个视频大小，已停止发送: {video_path}",
+                expected_file_count=len(video_paths),
+                confirmed_file_count=0,
+                failed_file=str(video_path),
+                failed_file_index=index,
+                qq_send_method=send_method,
+                qq_file_batch_max_bytes=max_bytes,
+            ) from exc
+        total_bytes += size_bytes
+        file_info = {
+            "path": video_path,
+            "file_index": index,
+            "size_bytes": size_bytes,
+        }
+        file_infos.append(file_info)
+
+    for file_info in file_infos:
+        index = int(file_info["file_index"])
+        video_path = Path(file_info["path"])
+        size_bytes = int(file_info["size_bytes"])
+        if size_bytes > max_bytes:
+            raise QQAutomationError(
+                f"第 {index} 个视频大小超过 QQ 非闪传安全线，已停止发送: {video_path}",
+                expected_file_count=len(video_paths),
+                confirmed_file_count=0,
+                failed_file=str(video_path),
+                failed_file_index=index,
+                qq_send_method=send_method,
+                qq_file_batch_max_bytes=max_bytes,
+                qq_video_total_bytes=total_bytes,
+                oversized_file_bytes=size_bytes,
+            )
+
+    batches: list[dict[str, Any]] = []
+    current_files: list[dict[str, Any]] = []
+    current_total = 0
+    for file_info in file_infos:
+        size_bytes = int(file_info["size_bytes"])
+        if current_files and current_total + size_bytes > max_bytes:
+            batches.append(_make_file_batch(len(batches) + 1, current_files, current_total))
+            current_files = []
+            current_total = 0
+        current_files.append(file_info)
+        current_total += size_bytes
+    if current_files:
+        batches.append(_make_file_batch(len(batches) + 1, current_files, current_total))
+
+    return {
+        "max_bytes": max_bytes,
+        "total_bytes": total_bytes,
+        "batches": batches,
+        "batch_summaries": [_file_batch_summary(batch) for batch in batches],
+    }
+
+
+def _make_file_batch(batch_index: int, file_infos: list[dict[str, Any]], total_bytes: int) -> dict[str, Any]:
+    return {
+        "batch_index": batch_index,
+        "files": [file_info["path"] for file_info in file_infos],
+        "file_infos": list(file_infos),
+        "file_count": len(file_infos),
+        "total_bytes": total_bytes,
+        "start_file_index": int(file_infos[0]["file_index"]),
+        "end_file_index": int(file_infos[-1]["file_index"]),
+    }
+
+
+def _file_batch_summary(batch: dict[str, Any]) -> dict[str, Any]:
+    files = [Path(path) for path in batch.get("files", [])]
+    return {
+        "batch_index": int(batch["batch_index"]),
+        "start_file_index": int(batch["start_file_index"]),
+        "end_file_index": int(batch["end_file_index"]),
+        "file_count": int(batch["file_count"]),
+        "total_bytes": int(batch["total_bytes"]),
+        "file_names": [path.name for path in files],
+    }
+
+
+def _copy_finder_files_to_clipboard(parent_dir: Path, files: list[Path]) -> None:
+    if not files:
+        raise QQAutomationError("没有可通过 Finder 复制的视频文件")
+    file_aliases = _applescript_alias_list(files)
+    applescript = f'''
+set parentAlias to (POSIX file "{_escape_applescript(str(parent_dir))}") as alias
+set selectedItems to {{{file_aliases}}}
+tell application "Finder"
+    activate
+    open parentAlias
+    delay 0.5
+    set selection to selectedItems
+end tell
+delay 0.2
+tell application "System Events"
+    keystroke "c" using {{command down}}
+end tell
+return "ok"
+'''
+    try:
+        result = subprocess.run(["osascript", "-e", applescript], capture_output=True, text=True, check=True)
+    except subprocess.CalledProcessError as exc:
+        error_text = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise QQAutomationError(
+            f"Finder 未能从 NAS 目录复制视频文件: {parent_dir}。{error_text}",
+            qq_send_method=QQ_SEND_METHOD_NAS_FINDER_BULK,
+            qq_source_dirs=[str(parent_dir)],
+            qq_selected_file_count=0,
+        ) from exc
+    if result.stdout.strip() != "ok":
+        raise QQAutomationError(
+            f"Finder 复制视频文件状态异常: {parent_dir}",
+            qq_send_method=QQ_SEND_METHOD_NAS_FINDER_BULK,
+            qq_source_dirs=[str(parent_dir)],
+            qq_selected_file_count=0,
+        )
+
+
+def _send_files_via_chat_box_one_by_one(video_paths: list[Path], *, package_id: str = "") -> dict[str, Any]:
+    if not video_paths:
+        raise QQAutomationError("没有可发送的视频文件")
+
+    _ensure_video_paths_ready(video_paths, send_method=QQ_SEND_METHOD_NAS_FILE_URL_SEQUENTIAL)
+    source_dirs = _source_dirs_from_video_paths(video_paths)
+    selected_file_count = len(video_paths)
+    sent_count = 0
+    _write_qq_send_log(
+        package_id,
+        "file_url_sequential_send_start",
+        expected_file_count=len(video_paths),
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+    )
+    try:
+        for index, video_path in enumerate(video_paths, start=1):
+            _send_single_file_via_chat_box(
+                video_path,
+                package_id=package_id,
+                index=index,
+                expected_file_count=len(video_paths),
+            )
+            sent_count += 1
+    except QQAutomationError as exc:
+        exc.details.setdefault("expected_file_count", len(video_paths))
+        exc.details.setdefault("confirmed_file_count", sent_count)
+        exc.details.setdefault("qq_send_method", QQ_SEND_METHOD_NAS_FILE_URL_SEQUENTIAL)
+        exc.details.setdefault("qq_source_dirs", source_dirs)
+        exc.details.setdefault("qq_selected_file_count", selected_file_count)
+        _write_qq_send_log(
+            package_id,
+            "file_url_sequential_send_failed",
+            expected_file_count=len(video_paths),
+            confirmed_file_count=sent_count,
+            failed_file=str(video_paths[sent_count]) if sent_count < len(video_paths) else "",
+            error=str(exc),
+        )
+        raise
+
+    result = {
+        "qq_send_method": QQ_SEND_METHOD_NAS_FILE_URL_SEQUENTIAL,
+        "qq_source_dirs": source_dirs,
+        "qq_selected_file_count": selected_file_count,
+        "qq_confirmed_file_count": sent_count,
+    }
+    _write_qq_send_log(
+        package_id,
+        "file_url_sequential_send_complete",
+        expected_file_count=len(video_paths),
+        confirmed_file_count=sent_count,
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+    )
+    return result
+
+
+def _send_files_via_chat_box_sized_batches(video_paths: list[Path], *, package_id: str = "") -> dict[str, Any]:
+    if not video_paths:
+        raise QQAutomationError("没有可发送的视频文件")
+
+    send_method = QQ_SEND_METHOD_NAS_FILE_URL_SIZED_BATCHES
+    _ensure_video_paths_ready(video_paths, send_method=send_method)
+    source_dirs = _source_dirs_from_video_paths(video_paths)
+    selected_file_count = len(video_paths)
+    try:
+        plan = _plan_sized_file_batches(video_paths, send_method=send_method)
+    except QQAutomationError as exc:
+        exc.details.setdefault("qq_source_dirs", source_dirs)
+        exc.details.setdefault("qq_selected_file_count", selected_file_count)
+        exc.details.setdefault("qq_file_batches", [])
+        raise
+    sent_count = 0
+    _write_qq_send_log(
+        package_id,
+        "file_url_sized_batches_send_start",
+        expected_file_count=len(video_paths),
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+        qq_file_batch_max_bytes=plan["max_bytes"],
+        qq_video_total_bytes=plan["total_bytes"],
+        qq_file_batches=plan["batch_summaries"],
+    )
+    try:
+        for batch in plan["batches"]:
+            _send_file_batch_via_chat_box(
+                batch,
+                package_id=package_id,
+                expected_file_count=len(video_paths),
+                confirmed_before_batch=sent_count,
+            )
+            sent_count += int(batch["file_count"])
+    except QQAutomationError as exc:
+        exc.details.setdefault("expected_file_count", len(video_paths))
+        exc.details.setdefault("confirmed_file_count", sent_count)
+        exc.details.setdefault("qq_send_method", send_method)
+        exc.details.setdefault("qq_source_dirs", source_dirs)
+        exc.details.setdefault("qq_selected_file_count", selected_file_count)
+        exc.details.setdefault("qq_file_batch_max_bytes", plan["max_bytes"])
+        exc.details.setdefault("qq_video_total_bytes", plan["total_bytes"])
+        exc.details.setdefault("qq_file_batches", plan["batch_summaries"])
+        failed_file = ""
+        if sent_count < len(video_paths):
+            failed_file = str(video_paths[sent_count])
+        _write_qq_send_log(
+            package_id,
+            "file_url_sized_batches_send_failed",
+            expected_file_count=len(video_paths),
+            confirmed_file_count=sent_count,
+            failed_file=failed_file,
+            error=str(exc),
+        )
+        raise
+
+    result = {
+        "qq_send_method": send_method,
+        "qq_source_dirs": source_dirs,
+        "qq_selected_file_count": selected_file_count,
+        "qq_confirmed_file_count": sent_count,
+        "qq_file_batch_max_bytes": plan["max_bytes"],
+        "qq_video_total_bytes": plan["total_bytes"],
+        "qq_file_batches": plan["batch_summaries"],
+    }
+    _write_qq_send_log(
+        package_id,
+        "file_url_sized_batches_send_complete",
+        expected_file_count=len(video_paths),
+        confirmed_file_count=sent_count,
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+        qq_file_batch_max_bytes=plan["max_bytes"],
+        qq_video_total_bytes=plan["total_bytes"],
+        qq_file_batches=plan["batch_summaries"],
+    )
+    return result
+
+
+def _send_file_batch_via_chat_box(
+    batch: dict[str, Any],
+    *,
+    package_id: str,
+    expected_file_count: int,
+    confirmed_before_batch: int,
+) -> None:
+    batch_files = [Path(path) for path in batch["files"]]
+    batch_index = int(batch["batch_index"])
+    first_file_index = int(batch["start_file_index"])
+    _write_qq_send_log(
+        package_id,
+        "chatbox_file_batch_start",
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        file_count=len(batch_files),
+        total_bytes=int(batch["total_bytes"]),
+        start_file_index=first_file_index,
+        end_file_index=int(batch["end_file_index"]),
+        file_names=[path.name for path in batch_files],
+    )
+    try:
+        _copy_files_to_clipboard(batch_files)
+    except QQAutomationError as exc:
+        _write_qq_send_log(
+            package_id,
+            "file_url_batch_clipboard_failed",
+            batch_index=batch_index,
+            expected_file_count=expected_file_count,
+            file_count=len(batch_files),
+            file_names=[path.name for path in batch_files],
+            error=str(exc),
+        )
+        raise QQAutomationError(
+            f"无法复制第 {batch_index} 批视频到剪贴板: {batch_files[0]} 等 {len(batch_files)} 个文件",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=confirmed_before_batch,
+            failed_file=str(batch_files[0]) if batch_files else "",
+            failed_file_index=first_file_index,
+            failed_batch_index=batch_index,
+            qq_send_method=QQ_SEND_METHOD_NAS_FILE_URL_SIZED_BATCHES,
+            pasteboard_paths=exc.details.get("pasteboard_paths", []),
+        ) from exc
+
+    _focus_qq_chat_input()
+    pyautogui.hotkey("command", "v")
+    _wait_for_file_batch_ready(
+        batch_files,
+        package_id=package_id,
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        confirmed_before_batch=confirmed_before_batch,
+        first_file_index=first_file_index,
+    )
+    _assert_no_qq_file_batch_send_error(
+        package_id=package_id,
+        batch_index=batch_index,
+        phase="before_send",
+        video_paths=batch_files,
+        expected_file_count=expected_file_count,
+        confirmed_before_batch=confirmed_before_batch,
+        first_file_index=first_file_index,
+    )
+    _send_prepared_message_now()
+    _wait_for_file_batch_sent(
+        batch_files,
+        package_id=package_id,
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        confirmed_before_batch=confirmed_before_batch,
+        first_file_index=first_file_index,
+    )
+    _assert_no_qq_file_batch_send_error(
+        package_id=package_id,
+        batch_index=batch_index,
+        phase="after_send",
+        video_paths=batch_files,
+        expected_file_count=expected_file_count,
+        confirmed_before_batch=confirmed_before_batch,
+        first_file_index=first_file_index,
+    )
+    _write_qq_send_log(
+        package_id,
+        "chatbox_file_batch_complete",
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        confirmed_file_count=confirmed_before_batch + len(batch_files),
+        file_count=len(batch_files),
+        file_names=[path.name for path in batch_files],
+    )
+
+
+def _send_single_file_via_chat_box(
+    video_path: Path,
+    *,
+    package_id: str,
+    index: int,
+    expected_file_count: int,
+) -> None:
+    _write_qq_send_log(
+        package_id,
+        "chatbox_single_file_start",
+        file_index=index,
+        expected_file_count=expected_file_count,
+        file_name=video_path.name,
+        file_path=str(video_path),
+    )
+    try:
+        _copy_file_to_clipboard(video_path)
+    except QQAutomationError as exc:
+        _write_qq_send_log(
+            package_id,
+            "file_url_clipboard_failed",
+            file_index=index,
+            expected_file_count=expected_file_count,
+            file_name=video_path.name,
+            file_path=str(video_path),
+            error=str(exc),
+        )
+        raise QQAutomationError(
+            f"无法复制第 {index}/{expected_file_count} 个视频到剪贴板: {video_path}",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=index - 1,
+            failed_file=str(video_path),
+            failed_file_index=index,
+            qq_send_method=QQ_SEND_METHOD_NAS_FILE_URL_SEQUENTIAL,
+            pasteboard_paths=exc.details.get("pasteboard_paths", []),
+        ) from exc
+    _focus_qq_chat_input()
+    pyautogui.hotkey("command", "v")
+    _wait_for_single_file_ready(video_path, package_id=package_id, index=index, expected_file_count=expected_file_count)
+    _assert_no_qq_file_send_error(package_id=package_id, index=index, phase="before_send", video_path=video_path)
+    _send_prepared_message_now()
+    _wait_for_single_file_sent(video_path, package_id=package_id, index=index, expected_file_count=expected_file_count)
+    _assert_no_qq_file_send_error(package_id=package_id, index=index, phase="after_send", video_path=video_path)
+    _write_qq_send_log(
+        package_id,
+        "chatbox_single_file_complete",
+        file_index=index,
+        expected_file_count=expected_file_count,
+        file_name=video_path.name,
+    )
+
+
+def _copy_file_to_clipboard(video_path: Path) -> None:
+    _copy_files_to_clipboard([video_path])
+
+
+def _copy_files_to_clipboard(video_paths: list[Path]) -> None:
+    if not video_paths:
+        raise QQAutomationError("没有可复制到剪贴板的视频文件", pasteboard_paths=[])
+    try:
+        pasteboard_paths = _write_file_urls_to_pasteboard(video_paths)
+    except QQAutomationError:
+        raise
+    except Exception as exc:
+        raise QQAutomationError(
+            f"无法复制视频文件到剪贴板: {video_paths[0]} 等 {len(video_paths)} 个文件",
+            pasteboard_paths=[],
+        ) from exc
+
+    expected_paths = [_normalize_pasteboard_path(video_path) for video_path in video_paths]
+    normalized_paths = [_normalize_pasteboard_path(Path(path)) for path in pasteboard_paths]
+    if normalized_paths != expected_paths:
+        raise QQAutomationError(
+            f"剪贴板没有写入当前批次视频文件: {video_paths[0]} 等 {len(video_paths)} 个文件",
+            failed_file=str(video_paths[0]) if video_paths else "",
+            expected_pasteboard_paths=expected_paths,
+            pasteboard_paths=pasteboard_paths,
+        )
+
+
+def _write_single_file_url_to_pasteboard(video_path: Path) -> list[str]:
+    return _write_file_urls_to_pasteboard([video_path])
+
+
+def _write_file_urls_to_pasteboard(video_paths: list[Path]) -> list[str]:
+    pasteboard = _general_pasteboard()
+    file_urls = [_file_url_for_path(video_path) for video_path in video_paths]
+    pasteboard.clearContents()
+    if not pasteboard.writeObjects_(file_urls):
+        raise QQAutomationError(
+            f"macOS 剪贴板拒绝写入视频文件 URL: {video_paths[0]} 等 {len(video_paths)} 个文件",
+            failed_file=str(video_paths[0]) if video_paths else "",
+            pasteboard_paths=[],
+        )
+    return _read_file_url_paths_from_pasteboard(pasteboard)
+
+
+def _general_pasteboard():
+    return AppKit.NSPasteboard.generalPasteboard()
+
+
+def _file_url_for_path(video_path: Path):
+    return AppKit.NSURL.fileURLWithPath_(str(video_path))
+
+
+def _read_file_url_paths_from_pasteboard(pasteboard) -> list[str]:
+    urls = pasteboard.readObjectsForClasses_options_([AppKit.NSURL], {}) or []
+    paths: list[str] = []
+    for url in urls:
+        try:
+            is_file_url = bool(url.isFileURL())
+            path = str(url.path()) if is_file_url else ""
+        except Exception:
+            continue
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _normalize_pasteboard_path(video_path: Path) -> str:
+    return str(video_path)
+
+
+def _focus_qq_chat_input() -> None:
+    activate_qq()
+    window = _qq_main_window_bounds()
+    if window is None:
+        raise QQAutomationError("无法定位 QQ 主窗口，不能聚焦聊天输入框")
+    pyautogui.click(window["x"] + max(420, window["width"] // 2), window["y"] + window["height"] - 90)
+    time.sleep(0.2)
+
+
+def _wait_for_single_file_ready(
+    video_path: Path,
+    *,
+    package_id: str,
+    index: int,
+    expected_file_count: int,
+) -> None:
+    deadline = time.time() + 10.0
+    last_text = ""
+    while time.time() < deadline:
+        status_text = _read_qq_file_send_status_text(phase="ready")
+        if _qq_text_has_file_send_error(status_text, expected_file_name=video_path.name):
+            _raise_file_send_error(video_path, package_id=package_id, index=index, phase="ready", visible_text=status_text)
+        visible_text = _read_screen_text()
+        last_text = visible_text or last_text
+        if _extract_send_button_count(visible_text) == 1 or _count_confirmed_file_names(visible_text, [video_path.name]) == 1:
+            return
+        time.sleep(0.5)
+
+    raise QQAutomationError(
+        f"QQ 未确认第 {index}/{expected_file_count} 个视频已挂载到聊天框: {video_path.name}",
+        expected_file_count=expected_file_count,
+        confirmed_file_count=index - 1,
+        failed_file=str(video_path),
+        failed_file_index=index,
+        visible_text=last_text[:300],
+    )
+
+
+def _wait_for_file_batch_ready(
+    video_paths: list[Path],
+    *,
+    package_id: str,
+    batch_index: int,
+    expected_file_count: int,
+    confirmed_before_batch: int,
+    first_file_index: int,
+) -> None:
+    batch_file_count = len(video_paths)
+    expected_names = [video_path.name for video_path in video_paths]
+    deadline = time.time() + max(10.0, batch_file_count * 1.5)
+    last_text = ""
+    while time.time() < deadline:
+        status_text = _read_qq_file_batch_status_text(phase="ready")
+        if _qq_text_has_file_batch_send_error(status_text, expected_names=expected_names):
+            _raise_file_batch_send_error(
+                video_paths,
+                package_id=package_id,
+                batch_index=batch_index,
+                phase="ready",
+                visible_text=status_text,
+                expected_file_count=expected_file_count,
+                confirmed_before_batch=confirmed_before_batch,
+                first_file_index=first_file_index,
+            )
+        visible_text = _read_screen_text()
+        last_text = visible_text or last_text
+        send_count = max(_extract_send_button_count(status_text) or 0, _extract_send_button_count(visible_text) or 0)
+        confirmed_names = max(
+            _count_confirmed_file_names(status_text, expected_names),
+            _count_confirmed_file_names(visible_text, expected_names),
+        )
+        if send_count == batch_file_count or confirmed_names == batch_file_count:
+            return
+        time.sleep(0.5)
+
+    raise QQAutomationError(
+        f"QQ 未确认第 {batch_index} 批 {batch_file_count} 个视频已挂载到聊天框",
+        expected_file_count=expected_file_count,
+        confirmed_file_count=confirmed_before_batch,
+        failed_file=str(video_paths[0]) if video_paths else "",
+        failed_file_index=first_file_index,
+        failed_batch_index=batch_index,
+        visible_text=last_text[:300],
+    )
+
+
+def _wait_for_single_file_sent(
+    video_path: Path,
+    *,
+    package_id: str,
+    index: int,
+    expected_file_count: int,
+) -> None:
+    deadline = time.time() + 12.0
+    last_text = ""
+    while time.time() < deadline:
+        status_text = _read_qq_file_send_status_text(phase="sent")
+        if _qq_text_has_file_send_error(status_text, expected_file_name=video_path.name):
+            _raise_file_send_error(video_path, package_id=package_id, index=index, phase="sent", visible_text=status_text)
+        visible_text = _read_screen_text()
+        last_text = visible_text or last_text
+        if _count_confirmed_file_names(visible_text, [video_path.name]) == 1 and _extract_send_button_count(visible_text) != 1:
+            return
+        time.sleep(0.6)
+
+    raise QQAutomationError(
+        f"QQ 未确认第 {index}/{expected_file_count} 个视频已经发送完成: {video_path.name}",
+        expected_file_count=expected_file_count,
+        confirmed_file_count=index - 1,
+        failed_file=str(video_path),
+        failed_file_index=index,
+        visible_text=last_text[:300],
+    )
+
+
+def _wait_for_file_batch_sent(
+    video_paths: list[Path],
+    *,
+    package_id: str,
+    batch_index: int,
+    expected_file_count: int,
+    confirmed_before_batch: int,
+    first_file_index: int,
+) -> None:
+    batch_file_count = len(video_paths)
+    expected_names = [video_path.name for video_path in video_paths]
+    deadline = time.time() + max(12.0, batch_file_count * 2.0)
+    last_text = ""
+    while time.time() < deadline:
+        status_text = _read_qq_file_batch_status_text(phase="sent")
+        if _qq_text_has_file_batch_send_error(status_text, expected_names=expected_names):
+            _raise_file_batch_send_error(
+                video_paths,
+                package_id=package_id,
+                batch_index=batch_index,
+                phase="sent",
+                visible_text=status_text,
+                expected_file_count=expected_file_count,
+                confirmed_before_batch=confirmed_before_batch,
+                first_file_index=first_file_index,
+            )
+        visible_text = _read_screen_text()
+        last_text = visible_text or last_text
+        confirmed_names = max(
+            _count_confirmed_file_names(status_text, expected_names),
+            _count_confirmed_file_names(visible_text, expected_names),
+        )
+        send_count = max(_extract_send_button_count(status_text) or 0, _extract_send_button_count(visible_text) or 0)
+        if confirmed_names > 0 and send_count != batch_file_count:
+            return
+        time.sleep(0.6)
+
+    raise QQAutomationError(
+        f"QQ 未确认第 {batch_index} 批 {batch_file_count} 个视频已经发送完成",
+        expected_file_count=expected_file_count,
+        confirmed_file_count=confirmed_before_batch,
+        failed_file=str(video_paths[0]) if video_paths else "",
+        failed_file_index=first_file_index,
+        failed_batch_index=batch_index,
+        visible_text=last_text[:300],
+    )
+
+
+def _assert_no_qq_file_send_error(
+    *,
+    package_id: str,
+    index: int,
+    phase: str,
+    video_path: Path | None = None,
+) -> None:
+    visible_text = _read_qq_file_send_status_text(phase=phase)
+    expected_file_name = video_path.name if video_path else ""
+    if _qq_text_has_file_send_error(visible_text, expected_file_name=expected_file_name):
+        _raise_file_send_error(video_path or Path(""), package_id=package_id, index=index, phase=phase, visible_text=visible_text)
+
+
+def _assert_no_qq_file_batch_send_error(
+    *,
+    package_id: str,
+    batch_index: int,
+    phase: str,
+    video_paths: list[Path],
+    expected_file_count: int,
+    confirmed_before_batch: int,
+    first_file_index: int,
+) -> None:
+    visible_text = _read_qq_file_batch_status_text(phase=phase)
+    if _qq_text_has_file_batch_send_error(visible_text, expected_names=[video_path.name for video_path in video_paths]):
+        _raise_file_batch_send_error(
+            video_paths,
+            package_id=package_id,
+            batch_index=batch_index,
+            phase=phase,
+            visible_text=visible_text,
+            expected_file_count=expected_file_count,
+            confirmed_before_batch=confirmed_before_batch,
+            first_file_index=first_file_index,
+        )
+
+
+def _read_qq_file_send_status_text(*, phase: str) -> str:
+    window = _qq_main_window_bounds()
+    if window is None:
+        return ""
+    return _read_screen_text(_qq_file_send_status_region(window, phase=phase))
+
+
+def _read_qq_file_batch_status_text(*, phase: str) -> str:
+    texts = [
+        _read_qq_file_send_status_text(phase=phase),
+        _read_qq_accessibility_button_text(),
+        _read_qq_accessibility_text(),
+        _read_screen_text(),
+    ]
+    return "\n".join(text for text in texts if text)
+
+
+def _qq_file_send_status_region(window: dict[str, int], *, phase: str) -> dict[str, int]:
+    chat_left = window["x"] + min(max(360, window["width"] // 3), max(360, window["width"] - 360))
+    right_padding = 20
+    bottom = window["y"] + window["height"] - 35
+    if phase in {"ready", "before_send"}:
+        top = window["y"] + max(200, window["height"] - 300)
+    else:
+        top = window["y"] + max(130, int(window["height"] * 0.45))
+    if top >= bottom:
+        top = window["y"] + max(90, window["height"] - 220)
+    return {
+        "x": chat_left,
+        "y": top,
+        "width": max(260, window["x"] + window["width"] - chat_left - right_padding),
+        "height": max(120, bottom - top),
+    }
+
+
+def _qq_text_has_file_send_error(visible_text: str, *, expected_file_name: str = "") -> bool:
+    text = str(visible_text or "")
+    if not expected_file_name:
+        return False
+    expected_file_text = _normalize_compare_text(expected_file_name)
+    lines = [line for line in text.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        if expected_file_text not in _normalize_compare_text(line):
+            continue
+        current_file_block = "\n".join(lines[index : index + 3])
+        if any(marker in current_file_block for marker in QQ_FILE_SEND_ERROR_MARKERS):
+            return True
+    return False
+
+
+def _qq_text_has_file_batch_send_error(visible_text: str, *, expected_names: list[str]) -> bool:
+    text = str(visible_text or "")
+    normalized_expected_names = [_normalize_compare_text(expected_name) for expected_name in expected_names]
+    normalized_text = _normalize_compare_text(text)
+    has_current_file_name = any(expected_name and expected_name in normalized_text for expected_name in normalized_expected_names)
+    if any(marker in text for marker in ("文件总大小超过", "转为闪传", "闪传发送")):
+        return True
+    if has_current_file_name and any(marker in text for marker in QQ_FILE_SEND_FLASH_MARKERS):
+        return True
+    if not expected_names:
+        return False
+    lines = [line for line in text.splitlines() if line.strip()]
+    for index, line in enumerate(lines):
+        normalized_line = _normalize_compare_text(line)
+        if not any(expected_name and expected_name in normalized_line for expected_name in normalized_expected_names):
+            continue
+        current_file_block = "\n".join(lines[index : index + 3])
+        if any(marker in current_file_block for marker in QQ_FILE_SEND_ERROR_MARKERS):
+            return True
+    return False
+
+
+def _raise_file_send_error(
+    video_path: Path,
+    *,
+    package_id: str,
+    index: int,
+    phase: str,
+    visible_text: str,
+) -> None:
+    _write_qq_send_log(
+        package_id,
+        "chatbox_file_send_error_marker",
+        file_index=index,
+        phase=phase,
+        file_name=video_path.name if str(video_path) else "",
+        visible_text=str(visible_text or "")[:300],
+    )
+    raise QQAutomationError(
+        f"QQ 第 {index} 个视频发送出现闪送或异常提示，已停止后续发送和回写。",
+        confirmed_file_count=index - 1,
+        failed_file=str(video_path) if str(video_path) else "",
+        failed_file_index=index,
+        visible_text=str(visible_text or "")[:300],
+    )
+
+
+def _raise_file_batch_send_error(
+    video_paths: list[Path],
+    *,
+    package_id: str,
+    batch_index: int,
+    phase: str,
+    visible_text: str,
+    expected_file_count: int,
+    confirmed_before_batch: int,
+    first_file_index: int,
+) -> None:
+    file_names = [video_path.name for video_path in video_paths]
+    _write_qq_send_log(
+        package_id,
+        "chatbox_file_batch_send_error_marker",
+        batch_index=batch_index,
+        phase=phase,
+        file_names=file_names,
+        visible_text=str(visible_text or "")[:300],
+    )
+    raise QQAutomationError(
+        f"QQ 第 {batch_index} 批视频发送出现闪传或异常提示，已停止后续发送和回写。",
+        expected_file_count=expected_file_count,
+        confirmed_file_count=confirmed_before_batch,
+        failed_file=str(video_paths[0]) if video_paths else "",
+        failed_file_index=first_file_index,
+        failed_batch_index=batch_index,
+        visible_text=str(visible_text or "")[:300],
+    )
+
+
 def _create_file_staging_dir(video_paths: list[Path], *, package_id: str) -> dict[str, Any]:
     if not video_paths:
         raise QQAutomationError("没有可加入发送目录的视频文件")
@@ -1142,7 +2188,7 @@ def _qq_main_window_bounds() -> dict[str, int] | None:
     return max(candidates, key=lambda item: item["width"] * item["height"])
 
 
-def _verify_qq_pending_files(video_paths: list[Path]) -> int:
+def _verify_qq_pending_files(video_paths: list[Path], *, package_id: str = "") -> int:
     expected_file_count = len(video_paths)
     if expected_file_count <= 0:
         raise QQAutomationError("没有可校验的视频文件")
@@ -1150,22 +2196,153 @@ def _verify_qq_pending_files(video_paths: list[Path]) -> int:
     expected_names = [video_path.name for video_path in video_paths]
     deadline = time.time() + max(8.0, expected_file_count * 1.5)
     last_text = ""
+    last_detected_count = 0
     while time.time() < deadline:
-        visible_text = _read_screen_text()
+        sources = _read_qq_pending_file_confirmation_sources()
+        visible_text = _join_confirmation_sources(sources)
         last_text = visible_text or last_text
-        confirmed_count = _count_confirmed_file_names(visible_text, expected_names)
-        send_count = _extract_send_button_count(visible_text)
+        confirmed_count = _count_confirmed_file_names(sources["status_region"], expected_names)
+        send_count = max(
+            (_extract_send_button_count(sources["status_region"]) or 0),
+            (_extract_send_button_count(sources["accessibility_buttons"]) or 0),
+        )
+        last_detected_count = max(send_count, confirmed_count)
+        _write_qq_send_log(
+            package_id,
+            "pending_files_confirmation_poll",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=last_detected_count,
+            send_button_count=send_count,
+            file_name_count=confirmed_count,
+            visible_text=visible_text[:300],
+        )
         if send_count == expected_file_count or confirmed_count == expected_file_count:
             return expected_file_count
         time.sleep(0.6)
 
-    detected_count = max(_extract_send_button_count(last_text) or 0, _count_confirmed_file_names(last_text, expected_names))
+    detected_count = last_detected_count
     raise QQAutomationError(
         f"QQ 没有确认挂载全部视频：应挂载 {expected_file_count} 个，识别到 {detected_count} 个。"
         "已停止发送文案和回写 Windows，请检查 QQ 文件选择窗口或权限。",
         expected_file_count=expected_file_count,
         confirmed_file_count=detected_count,
+        visible_text=last_text[:300],
     )
+
+
+def _read_qq_pending_file_confirmation_sources() -> dict[str, str]:
+    return {
+        "status_region": _read_qq_file_send_status_text(phase="ready"),
+        "accessibility_buttons": _read_qq_accessibility_button_text(),
+        "accessibility_text": _read_qq_accessibility_text(),
+        "full_screen": _read_screen_text(),
+    }
+
+
+def _join_confirmation_sources(sources: dict[str, str]) -> str:
+    return "\n".join(text for text in sources.values() if text)
+
+
+def _read_qq_accessibility_button_text() -> str:
+    applescript = '''
+tell application "System Events"
+    tell process "QQ"
+        set collectedText to {}
+        repeat with theWindow in windows
+            try
+                set collectedText to collectedText & my buttonValues(theWindow)
+            end try
+        end repeat
+    end tell
+end tell
+return my joinText(collectedText)
+
+on buttonValues(rootElement)
+    set valuesList to {}
+    try
+        set buttonElements to every button of entire contents of rootElement
+        repeat with buttonElement in buttonElements
+            try
+                set elementName to name of buttonElement
+                if elementName is not missing value and elementName is not "" then set end of valuesList to elementName as text
+            end try
+            try
+                set elementDescription to description of buttonElement
+                if elementDescription is not missing value and elementDescription is not "" then set end of valuesList to elementDescription as text
+            end try
+            try
+                set elementValue to value of buttonElement
+                if elementValue is not missing value and elementValue is not "" then set end of valuesList to elementValue as text
+            end try
+        end repeat
+    end try
+    return valuesList
+end buttonValues
+
+on joinText(valuesList)
+    set oldDelimiters to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to linefeed
+    set joinedText to valuesList as text
+    set AppleScript's text item delimiters to oldDelimiters
+    return joinedText
+end joinText
+'''
+    try:
+        result = subprocess.run(["osascript", "-e", applescript], capture_output=True, text=True, timeout=4, check=True)
+    except (subprocess.SubprocessError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip()
+
+
+def _read_qq_accessibility_text() -> str:
+    applescript = '''
+tell application "System Events"
+    tell process "QQ"
+        set collectedText to {}
+        repeat with theWindow in windows
+            try
+                set collectedText to collectedText & my textValues(theWindow)
+            end try
+        end repeat
+    end tell
+end tell
+return my joinText(collectedText)
+
+on textValues(rootElement)
+    set valuesList to {}
+    try
+        set elementName to name of rootElement
+        if elementName is not missing value and elementName is not "" then set end of valuesList to elementName as text
+    end try
+    try
+        set elementValue to value of rootElement
+        if elementValue is not missing value and elementValue is not "" then set end of valuesList to elementValue as text
+    end try
+    try
+        set elementDescription to description of rootElement
+        if elementDescription is not missing value and elementDescription is not "" then set end of valuesList to elementDescription as text
+    end try
+    try
+        repeat with childElement in UI elements of rootElement
+            set valuesList to valuesList & my textValues(childElement)
+        end repeat
+    end try
+    return valuesList
+end textValues
+
+on joinText(valuesList)
+    set oldDelimiters to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to linefeed
+    set joinedText to valuesList as text
+    set AppleScript's text item delimiters to oldDelimiters
+    return joinedText
+end joinText
+'''
+    try:
+        result = subprocess.run(["osascript", "-e", applescript], capture_output=True, text=True, timeout=4, check=True)
+    except (subprocess.SubprocessError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip()
 
 
 def _read_screen_text(region: dict[str, int] | None = None) -> str:
@@ -1274,6 +2451,10 @@ def _escape_applescript(value: str) -> str:
 
 def _applescript_string_list(values: list[str]) -> str:
     return ", ".join(f'"{_escape_applescript(value)}"' for value in values)
+
+
+def _applescript_alias_list(paths: list[Path]) -> str:
+    return ", ".join(f'(POSIX file "{_escape_applescript(str(path))}") as alias' for path in paths)
 
 
 def _staging_file_paths(staging_dir: Path) -> list[Path]:

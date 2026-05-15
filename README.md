@@ -1,6 +1,6 @@
 # QQ 学习资料自动分发助手 - Mac 发送服务
 
-更新日期：2026-05-12
+更新日期：2026-05-15
 
 ## 项目定位
 
@@ -15,12 +15,12 @@
 - 支持从 Windows 拉取“今日客户资料包”，按客户展示待发送卡片。
 - 支持旧版单任务上传接口：Windows 通过 `multipart/form-data` 上传 `task_json` 和 `video_file`。
 - 本地保存任务、资料包缓存、视频文件和发送状态。
-- 网页可复制 QQ 号、复制/编辑话术、刷新今日名单、检查 Windows 连接、自动发送资料包、重试回写。
-- QQ 自动化会搜索目标 QQ、校验目标客户、添加全部视频、识别确认视频数量、发送视频、发送话术。
+- 网页可复制 QQ 号、复制/编辑话术、刷新今日名单、检查 Windows 连接、自动发送单个资料包、队列发送今日待发资料包、重试回写。
+- QQ 自动化会搜索目标 QQ、校验目标客户，发送前按 1.9GB 安全线把 NAS 视频分批写入 macOS 文件 URL 剪贴板并粘贴到 QQ，确认当前批次正常发送后再继续后续批次和话术。
 - QQ 搜索目标时会优先尝试辅助功能填入搜索框，并用 OCR 确认目标 QQ 已出现在搜索区域；如果输入失败会停止发送。
 - QQ 搜索到目标后会明确点击联系人结果进入会话；如果辅助功能点击后弹层未关闭，会改用联系人结果坐标点击。
 - 点击自动发送后，如果“龙猫云机场”发送前处于“已连接”，系统会先临时断开 VPN，QQ 发送成功或失败后再恢复连接，不退出龙猫云程序。
-- QQ 自动化会为每个资料包创建 staging 发送目录，并记录 staging 文件数量、QQ 实际确认文件数量和目标会话确认文本。
+- QQ 自动化会记录 NAS 来源目录、剪贴板视频数量、QQ 实际确认文件数量和目标会话确认文本。
 - 只有目标 QQ 校验通过且视频数量完整确认后，才允许回写 Windows。
 - 如果 QQ 可能已发送但 Windows 回写失败，系统只允许在安全条件满足时重试回写，避免重复发送。
 
@@ -31,7 +31,7 @@ app/
   config.py              路径、默认配置、状态常量
   main.py                FastAPI 入口和全部 API 路由
   models.py              Pydantic 请求/响应模型
-  qq_automation.py       QQ、Finder、AppleScript、OCR 自动化
+  qq_automation.py       QQ、macOS 剪贴板、Finder/AppleScript、OCR 自动化
   storage.py             本地 JSON 存储、资料包合并和状态保留
   static/style.css       网页样式
   templates/index.html   Mac 发送操作台页面
@@ -58,6 +58,8 @@ AGENTS.md                Codex 接手说明
 - `POST /api/tasks/{task_id}/send-qq`：旧版单任务确认发送并回写。
 - `POST /api/send-packages/{package_id}/prepare-qq`：资料包准备 QQ。
 - `POST /api/send-packages/{package_id}/send-qq`：资料包自动发送并回写。
+- `POST /api/send-packages/queue/start`：按页面顺序启动今日待发资料包队列。
+- `GET /api/send-packages/queue/{queue_id}`：读取队列进度和失败原因。
 - `POST /api/send-packages/{package_id}/retry-callback`：在安全记录满足时只重试 Windows 回写。
 
 ## 本地运行
@@ -78,13 +80,13 @@ http://127.0.0.1:8766/
 
 ## 当前验证
 
-2026-05-12 已运行：
+2026-05-15 已运行：
 
 ```bash
 ./.venv/bin/python -m pytest -q
 ```
 
-结果：`20 passed`。
+结果：`52 passed`。
 
 ## 重要安全边界
 
