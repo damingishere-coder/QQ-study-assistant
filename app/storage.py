@@ -124,6 +124,7 @@ def _normalize_video(video_data: Any) -> dict[str, Any]:
     normalized = dict(video_data)
     raw_source = normalized.get("nas_source_file_path") or normalized.get("source_file_path") or ""
     normalized.setdefault("source_file_path", raw_source)
+    normalized.setdefault("file_name", Path(str(normalized.get("mac_video_path") or normalized.get("source_file_path") or "")).name)
     normalized["display_video_path"] = str(raw_source or normalized.get("mac_video_path") or "")
     return normalized
 
@@ -136,7 +137,10 @@ def _normalize_package(package_data: dict[str, Any], package_date: str | None = 
     normalized.setdefault("callback_status", "")
     normalized.setdefault("last_callback_error", "")
     normalized.setdefault("qq_send_status", "")
+    normalized.setdefault("qq_prepare_status", "")
     normalized.setdefault("final_message_text", normalized.get("message_text") or "")
+    normalized.setdefault("manual_confirm_required", True)
+    normalized.setdefault("send_mode", "prepare_only")
 
     videos = normalized.get("videos")
     if not isinstance(videos, list):
@@ -167,9 +171,13 @@ def _normalize_package(package_data: dict[str, Any], package_date: str | None = 
         "nas-file-url-sequential-v1",
         "nas-file-url-sized-batches-v1",
     }
+    retryable_send_record = bool(
+        normalized.get("qq_auto_send_version") in callback_retry_versions
+        or normalized.get("qq_send_status") == "人工确认已发送，回写失败"
+    )
     normalized["can_retry_callback"] = bool(
         normalized.get("last_callback_error")
-        and normalized.get("qq_auto_send_version") in callback_retry_versions
+        and retryable_send_record
         and normalized.get("qq_target_confirmed")
         and normalized["video_count"] > 0
         and confirmed_count == normalized["video_count"]
@@ -236,6 +244,8 @@ def _merge_local_package_state(new_package: dict[str, Any], old_package: dict[st
         "qq_file_batches",
         "qq_failed_batch_index",
         "qq_failed_file_index",
+        "manual_confirm_required",
+        "send_mode",
     ]
     for key in state_keys:
         if old_package.get(key):
@@ -372,6 +382,36 @@ def save_today_package(package_id: str, updated_package: dict[str, Any]) -> None
         raise FileNotFoundError(f"客户资料包不存在: {package_id}")
 
     packages.sort(key=_package_sort_key)
+    data["packages"] = packages
+    with TODAY_SEND_PACKAGES_FILE.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def upsert_today_package(package_id: str, updated_package: dict[str, Any]) -> None:
+    data = _load_package_store()
+    package_date = str(updated_package.get("task_date") or updated_package.get("date") or data.get("date") or "")
+    package_found = False
+    packages: list[dict[str, Any]] = []
+
+    for package_data in data.get("packages", []):
+        if not isinstance(package_data, dict):
+            continue
+        current_id = str(package_data.get("package_id"))
+        if current_id == str(package_id):
+            package_found = True
+            packages.append(_normalize_package(updated_package, package_date))
+        else:
+            packages.append(_normalize_package(package_data, data.get("date") or package_date or None))
+
+    if not package_found:
+        packages.append(_normalize_package(updated_package, package_date))
+
+    packages.sort(key=_package_sort_key)
+    data["ok"] = True
+    data["date"] = package_date
+    data.setdefault("windows_base_url", load_windows_base_url())
+    data.setdefault("fetched_at", "")
+    data.setdefault("last_refresh_error", "")
     data["packages"] = packages
     with TODAY_SEND_PACKAGES_FILE.open("w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)

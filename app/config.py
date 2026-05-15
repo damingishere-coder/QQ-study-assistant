@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 APP_NAME = "mac_qq_sender"
-APP_VERSION = "0.1.0"
+APP_VERSION = "1.0.0"
 APP_ROOT = Path.home() / "QQStudyAssistantMac"
 INBOX_DIR = APP_ROOT / "inbox"
 TASKS_DIR = INBOX_DIR / "tasks"

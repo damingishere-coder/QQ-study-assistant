@@ -28,6 +28,20 @@ class QQSendPayload(BaseModel):
     note: str = Field("Mac 确认后发送成功", description="回写 Windows 的备注")
 
 
+class QQPreparePackagePayload(BaseModel):
+    package_id: str = Field(..., min_length=1)
+    customer_id: int
+    customer_name: str = Field(..., min_length=1)
+    qq_number: str = Field(..., min_length=1)
+    avatar_url: str | None = None
+    task_date: str = Field(..., min_length=1)
+    message_text: str = Field(..., min_length=1)
+    windows_callback_url: str = Field(..., min_length=1)
+    manual_confirm_required: bool = True
+    send_mode: str = Field("prepare_only", min_length=1)
+    videos: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class WindowsBaseUrlPayload(BaseModel):
     windows_base_url: str = Field(..., min_length=1, description="Windows 后台基础地址，例如 http://192.168.1.25:8765")
 
@@ -35,13 +49,23 @@ class WindowsBaseUrlPayload(BaseModel):
 class PackageCallbackPayload(BaseModel):
     package_id: str
     customer_id: int
+    customer_name: str
     task_date: str
     status: str
     note: str
+    error_message: str | None = None
     sent_at: str
     final_message_text: str | None = None
-    sent_video_ids: list[int] = Field(default_factory=list)
     task_ids: list[int] = Field(default_factory=list)
+    sent_video_ids: list[int] = Field(default_factory=list)
+    sent_video_titles: list[str] = Field(default_factory=list)
+
+
+class PackageManualResultPayload(BaseModel):
+    status: str = Field(..., description="允许值: 已发送 / 失败")
+    note: str | None = Field(None, description="人工确认备注")
+    final_message_text: str | None = Field(None, description="实际发送的话术")
+    error_message: str | None = Field(None, description="失败时的详细错误信息")
 
 
 class CallbackRetryPayload(BaseModel):

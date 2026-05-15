@@ -1,6 +1,8 @@
-# QQ 学习资料自动分发助手 - Mac 发送服务
+# QQ 学习资料发送助手 - Mac 发送服务
 
-更新日期：2026-05-15
+更新日期：2026-05-16
+
+当前版本：1.0.0
 
 ## 项目定位
 
@@ -11,17 +13,20 @@
 ## 当前功能状态
 
 - Mac 本地服务监听 `8766`，提供健康检查、网页操作台和 JSON API。
+- 1.0.0 正式版主流程为“今日客户资料包”：支持单客户自动发送、页面“全部发送”队列、准备 QQ 后人工确认和安全回写重试。
 - 可配置 Windows 后台地址，默认指向 `http://192.168.1.25:8765`。
 - 支持从 Windows 拉取“今日客户资料包”，按客户展示待发送卡片。
-- 支持旧版单任务上传接口：Windows 通过 `multipart/form-data` 上传 `task_json` 和 `video_file`。
+- 支持新版资料包准备接口 `POST /api/qq/prepare-package`，以及旧版单任务上传接口 `POST /api/tasks`。
 - 本地保存任务、资料包缓存、视频文件和发送状态。
-- 网页可复制 QQ 号、复制/编辑话术、刷新今日名单、检查 Windows 连接、自动发送单个资料包、队列发送今日待发资料包、重试回写。
-- QQ 自动化会搜索目标 QQ、校验目标客户，发送前按 1.9GB 安全线把 NAS 视频分批写入 macOS 文件 URL 剪贴板并粘贴到 QQ，确认当前批次正常发送后再继续后续批次和话术。
+- 网页可按客户头像/姓名切换当前资料卡片，可复制 QQ 号、复制/编辑话术、刷新今日名单、检查 Windows 连接、自动发送单个客户、全部发送今日待发送客户、准备 QQ、人工确认成功/失败并回写 Windows。
+- 网页和 API 可在发送前预检 NAS 视频大小和 1.9GB 分批计划。
+- QQ 自动发送流程会搜索目标 QQ、校验目标客户，按 1.9GB 安全线把 NAS 视频分批写入 macOS 文件 URL 剪贴板并粘贴到 QQ，点击 QQ 文件发送按钮，全部视频发送完成后再发送话术。
+- 如果资料包按 1.9GB 安全线拆成多批，自动发送会逐批发送；队列遇到第一个失败客户会立即停止。
+- 如果“龙猫云机场”发送前处于已连接状态，单客户自动发送会在该客户流程前临时断开并在结束后恢复；“全部发送”队列只在整轮开始前断开一次，所有客户处理完或遇错停止后再恢复，切换客户时不会重复开关。
 - QQ 搜索目标时会优先尝试辅助功能填入搜索框，并用 OCR 确认目标 QQ 已出现在搜索区域；如果输入失败会停止发送。
 - QQ 搜索到目标后会明确点击联系人结果进入会话；如果辅助功能点击后弹层未关闭，会改用联系人结果坐标点击。
-- 点击自动发送后，如果“龙猫云机场”发送前处于“已连接”，系统会先临时断开 VPN，QQ 发送成功或失败后再恢复连接，不退出龙猫云程序。
 - QQ 自动化会记录 NAS 来源目录、剪贴板视频数量、QQ 实际确认文件数量和目标会话确认文本。
-- 只有目标 QQ 校验通过且视频数量完整确认后，才允许回写 Windows。
+- 只有目标 QQ 校验通过且视频数量完整确认后，才允许回写 Windows 为已发送。
 - 如果 QQ 可能已发送但 Windows 回写失败，系统只允许在安全条件满足时重试回写，避免重复发送。
 
 ## 目录结构
@@ -55,10 +60,13 @@ AGENTS.md                Codex 接手说明
 - `GET /api/tasks`：列出本地单任务。
 - `POST /api/tasks/{task_id}/result`：旧版单任务状态回写。
 - `POST /api/tasks/{task_id}/prepare-qq`：旧版单任务准备 QQ。
-- `POST /api/tasks/{task_id}/send-qq`：旧版单任务确认发送并回写。
-- `POST /api/send-packages/{package_id}/prepare-qq`：资料包准备 QQ。
-- `POST /api/send-packages/{package_id}/send-qq`：资料包自动发送并回写。
-- `POST /api/send-packages/queue/start`：按页面顺序启动今日待发资料包队列。
+- `POST /api/tasks/{task_id}/send-qq`：旧版单任务最终发送当前仍安全禁用，返回 403。
+- `POST /api/qq/prepare-package`：新版 Windows 资料包准备入口，接收资料包 JSON 并准备 QQ。
+- `POST /api/send-packages/{package_id}/prepare-qq`：本地缓存资料包准备 QQ。
+- `POST /api/send-packages/{package_id}/manual-result`：人工确认成功/失败后回写 Windows。
+- `GET /api/send-packages/{package_id}/send-plan`：只读预检资料包 NAS 视频大小和分批计划，不触发 QQ。
+- `POST /api/send-packages/{package_id}/send-qq`：自动发送单个资料包并回写 Windows。
+- `POST /api/send-packages/queue/start`：按页面顺序启动今日待发送资料包队列。
 - `GET /api/send-packages/queue/{queue_id}`：读取队列进度和失败原因。
 - `POST /api/send-packages/{package_id}/retry-callback`：在安全记录满足时只重试 Windows 回写。
 
@@ -80,17 +88,24 @@ http://127.0.0.1:8766/
 
 ## 当前验证
 
-2026-05-15 已运行：
+2026-05-16 已运行：
 
 ```bash
 ./.venv/bin/python -m pytest -q
 ```
 
-结果：`52 passed`。
+结果：`57 passed`。
+
+## 1.0 发布范围
+
+- 今日资料包刷新、页面客户切换、分批预检、单客户自动发送和“全部发送”队列。
+- NAS 视频按 1.9GB 安全线分批写入 macOS 文件 URL 剪贴板，批次发送异常会停止后续话术和 Windows 回写。
+- 目标 QQ 与视频数量完整确认后才允许回写 Windows；回写失败可在安全记录完整时只重试回写。
+- 龙猫 VPN 在单客户自动发送时按客户临时断开/恢复；“全部发送”队列只在整轮开始和结束各切换一次。
 
 ## 重要安全边界
 
-QQ 自动化会真实操作本机 QQ。没有明确确认前，不要随意运行会触发真实发送的接口。开发时优先运行单元测试；这些测试对 QQ 自动化和 Windows 回写做了 mock。
+QQ 自动化会真实操作本机 QQ，页面“自动发送”和“全部发送”会点击 QQ 文件发送按钮和消息发送键。开发时优先运行单元测试；这些测试对 QQ 自动化和 Windows 回写做了 mock。
 
 如果多视频资料包只被 QQ 确认到 1 个视频，系统会停止发送话术和 Windows 回写，并在页面显示实际确认数量。
 

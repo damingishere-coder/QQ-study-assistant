@@ -1,7 +1,7 @@
 import subprocess
 import time
 import unicodedata
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,6 +44,7 @@ QQ_FILE_BATCH_MAX_BYTES = 1_900_000_000
 QQ_SEND_METHOD_NAS_FINDER_BULK = "nas-finder-bulk-v1"
 QQ_SEND_METHOD_NAS_FILE_URL_SEQUENTIAL = "nas-file-url-sequential-v1"
 QQ_SEND_METHOD_NAS_FILE_URL_SIZED_BATCHES = "nas-file-url-sized-batches-v1"
+QQ_PREPARE_METHOD_NAS_FILE_URL_SIZED_BATCHES = "prepare-only-nas-file-url-sized-batches-v1"
 
 
 def resolve_video_path(task_data: dict[str, Any]) -> Path:
@@ -161,7 +162,67 @@ def prepare_qq_package(package_data: dict[str, Any], final_message_text: str) ->
     }
 
 
-def prepare_and_send_qq_package(package_data: dict[str, Any], final_message_text: str) -> dict[str, Any]:
+def prepare_qq_package_for_manual_send(package_data: dict[str, Any], final_message_text: str) -> dict[str, Any]:
+    resolved_videos = _resolve_package_videos(package_data)
+    video_paths = [Path(video["resolved_video_path"]) for video in resolved_videos]
+    target_qq_number = str(package_data.get("target_qq_number") or package_data.get("qq_number") or DEFAULT_TARGET_QQ_NUMBER)
+    customer_name = str(package_data.get("customer_name") or "").strip()
+    sender_qq_number = str(package_data.get("sender_qq_number") or DEFAULT_SENDER_QQ_NUMBER)
+    package_id = str(package_data.get("package_id") or "")
+    send_method = QQ_PREPARE_METHOD_NAS_FILE_URL_SIZED_BATCHES
+
+    _write_qq_send_log(package_id, "manual_prepare_package_start", target_qq_number=target_qq_number, expected_file_count=len(resolved_videos))
+    activate_qq()
+    target_confirmation = _open_and_confirm_target_contact(target_qq_number, customer_name=customer_name, package_id=package_id)
+    attach_result = _prepare_files_via_chat_box_sized_batches(video_paths, package_id=package_id)
+    _paste_text(final_message_text)
+    _write_qq_send_log(
+        package_id,
+        "manual_prepare_package_complete",
+        target_qq_number=target_confirmation["target_qq_number"],
+        expected_file_count=len(resolved_videos),
+        confirmed_file_count=attach_result["qq_confirmed_file_count"],
+    )
+
+    return {
+        "sender_qq_number": sender_qq_number,
+        "target_qq_number": target_confirmation["target_qq_number"],
+        "qq_target_confirmed": target_confirmation["qq_target_confirmed"],
+        "qq_target_customer_name": target_confirmation["qq_target_customer_name"],
+        "qq_target_confirmation_text": target_confirmation["qq_target_confirmation_text"],
+        "qq_target_confirmation_source": target_confirmation["qq_target_confirmation_source"],
+        "resolved_videos": resolved_videos,
+        "sent_video_ids": _ids_from_resolved_videos(resolved_videos, "video_id"),
+        "task_ids": _ids_from_resolved_videos(resolved_videos, "task_id"),
+        "qq_send_status": "待人工发送",
+        "qq_send_method": send_method,
+        "qq_expected_file_count": len(resolved_videos),
+        "qq_confirmed_file_count": attach_result["qq_confirmed_file_count"],
+        "qq_source_dirs": attach_result["qq_source_dirs"],
+        "qq_selected_file_count": attach_result["qq_selected_file_count"],
+        "qq_file_batch_max_bytes": attach_result.get("qq_file_batch_max_bytes"),
+        "qq_video_total_bytes": attach_result.get("qq_video_total_bytes"),
+        "qq_file_batches": attach_result.get("qq_file_batches", []),
+        "manual_confirm_required": True,
+        "send_mode": "prepare_only",
+    }
+
+
+def prepare_and_send_qq_package(
+    package_data: dict[str, Any],
+    final_message_text: str,
+    *,
+    manage_vpn: bool = True,
+) -> dict[str, Any]:
+    return _prepare_and_send_qq_package_legacy(package_data, final_message_text, manage_vpn=manage_vpn)
+
+
+def _prepare_and_send_qq_package_legacy(
+    package_data: dict[str, Any],
+    final_message_text: str,
+    *,
+    manage_vpn: bool = True,
+) -> dict[str, Any]:
     resolved_videos = _resolve_package_videos(package_data)
     target_qq_number = str(package_data.get("target_qq_number") or package_data.get("qq_number") or DEFAULT_TARGET_QQ_NUMBER)
     customer_name = str(package_data.get("customer_name") or "").strip()
@@ -169,7 +230,8 @@ def prepare_and_send_qq_package(package_data: dict[str, Any], final_message_text
     package_id = str(package_data.get("package_id") or "")
 
     _write_qq_send_log(package_id, "send_package_start", target_qq_number=target_qq_number, expected_file_count=len(resolved_videos))
-    with _longmao_vpn_disabled_for_qq_send(package_id):
+    vpn_guard = _longmao_vpn_disabled_for_qq_send(package_id) if manage_vpn else nullcontext()
+    with vpn_guard:
         activate_qq()
         target_confirmation = _open_and_confirm_target_contact(target_qq_number, customer_name=customer_name, package_id=package_id)
         attach_result = _send_files_via_chat_box_sized_batches(
@@ -240,6 +302,44 @@ def _ids_from_resolved_videos(resolved_videos: list[dict[str, Any]], key: str) -
         except (TypeError, ValueError):
             continue
     return ids
+
+
+def build_package_send_plan(package_data: dict[str, Any]) -> dict[str, Any]:
+    resolved_videos = _resolve_package_videos(package_data)
+    video_paths = [Path(video["resolved_video_path"]) for video in resolved_videos]
+    send_method = QQ_SEND_METHOD_NAS_FILE_URL_SIZED_BATCHES
+    _ensure_video_paths_ready(video_paths, send_method=send_method)
+    plan = _plan_sized_file_batches(video_paths, send_method=send_method)
+
+    file_sizes_by_index: dict[int, int] = {}
+    for batch in plan["batches"]:
+        for file_info in batch["file_infos"]:
+            file_sizes_by_index[int(file_info["file_index"])] = int(file_info["size_bytes"])
+
+    videos = []
+    for index, video in enumerate(resolved_videos, start=1):
+        video_path = Path(video["resolved_video_path"])
+        videos.append(
+            {
+                "file_index": index,
+                "task_id": video.get("task_id"),
+                "video_id": video.get("video_id"),
+                "video_title": video.get("video_title") or video_path.name,
+                "file_name": video_path.name,
+                "resolved_video_path": str(video_path),
+                "size_bytes": file_sizes_by_index.get(index, 0),
+            }
+        )
+
+    return {
+        "qq_send_method": send_method,
+        "qq_file_batch_max_bytes": plan["max_bytes"],
+        "qq_video_total_bytes": plan["total_bytes"],
+        "qq_selected_file_count": len(video_paths),
+        "qq_source_dirs": _source_dirs_from_video_paths(video_paths),
+        "videos": videos,
+        "qq_file_batches": plan["batch_summaries"],
+    }
 
 
 def send_prepared_message() -> None:
@@ -350,6 +450,12 @@ def _open_and_confirm_target_contact(
         "qq_target_confirmation_text": confirmation_text[:300],
         "qq_target_confirmation_source": confirmation_source,
     }
+
+
+@contextmanager
+def longmao_vpn_disabled_for_qq_send(package_id: str):
+    with _longmao_vpn_disabled_for_qq_send(package_id):
+        yield
 
 
 @contextmanager
@@ -1486,6 +1592,173 @@ def _send_files_via_chat_box_sized_batches(video_paths: list[Path], *, package_i
         qq_file_batches=plan["batch_summaries"],
     )
     return result
+
+
+def _prepare_files_via_chat_box_sized_batches(video_paths: list[Path], *, package_id: str = "") -> dict[str, Any]:
+    if not video_paths:
+        raise QQAutomationError("没有可准备发送的视频文件")
+
+    send_method = QQ_PREPARE_METHOD_NAS_FILE_URL_SIZED_BATCHES
+    _ensure_video_paths_ready(video_paths, send_method=send_method)
+    source_dirs = _source_dirs_from_video_paths(video_paths)
+    selected_file_count = len(video_paths)
+    try:
+        plan = _plan_sized_file_batches(video_paths, send_method=send_method)
+    except QQAutomationError as exc:
+        exc.details.setdefault("qq_source_dirs", source_dirs)
+        exc.details.setdefault("qq_selected_file_count", selected_file_count)
+        exc.details.setdefault("qq_file_batches", [])
+        raise
+    if len(plan["batches"]) > 1:
+        raise QQAutomationError(
+            f"资料包需要分 {len(plan['batches'])} 批准备，但 Mac 端不会自动点击 QQ 发送按钮，无法安全连续准备多批。"
+            "请在 Windows 端拆分资料包，或由人工在 QQ 中手动处理。",
+            expected_file_count=len(video_paths),
+            confirmed_file_count=0,
+            qq_send_method=send_method,
+            qq_source_dirs=source_dirs,
+            qq_selected_file_count=selected_file_count,
+            qq_file_batch_max_bytes=plan["max_bytes"],
+            qq_video_total_bytes=plan["total_bytes"],
+            qq_file_batches=plan["batch_summaries"],
+        )
+    prepared_count = 0
+    _write_qq_send_log(
+        package_id,
+        "prepare_only_file_batches_start",
+        expected_file_count=len(video_paths),
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+        qq_file_batch_max_bytes=plan["max_bytes"],
+        qq_video_total_bytes=plan["total_bytes"],
+        qq_file_batches=plan["batch_summaries"],
+    )
+    try:
+        for batch in plan["batches"]:
+            _prepare_file_batch_via_chat_box(
+                batch,
+                package_id=package_id,
+                expected_file_count=len(video_paths),
+                confirmed_before_batch=prepared_count,
+            )
+            prepared_count += int(batch["file_count"])
+    except QQAutomationError as exc:
+        exc.details.setdefault("expected_file_count", len(video_paths))
+        exc.details.setdefault("confirmed_file_count", prepared_count)
+        exc.details.setdefault("qq_send_method", send_method)
+        exc.details.setdefault("qq_source_dirs", source_dirs)
+        exc.details.setdefault("qq_selected_file_count", selected_file_count)
+        exc.details.setdefault("qq_file_batch_max_bytes", plan["max_bytes"])
+        exc.details.setdefault("qq_video_total_bytes", plan["total_bytes"])
+        exc.details.setdefault("qq_file_batches", plan["batch_summaries"])
+        failed_file = ""
+        if prepared_count < len(video_paths):
+            failed_file = str(video_paths[prepared_count])
+        _write_qq_send_log(
+            package_id,
+            "prepare_only_file_batches_failed",
+            expected_file_count=len(video_paths),
+            confirmed_file_count=prepared_count,
+            failed_file=failed_file,
+            error=str(exc),
+        )
+        raise
+
+    result = {
+        "qq_send_method": send_method,
+        "qq_source_dirs": source_dirs,
+        "qq_selected_file_count": selected_file_count,
+        "qq_confirmed_file_count": prepared_count,
+        "qq_file_batch_max_bytes": plan["max_bytes"],
+        "qq_video_total_bytes": plan["total_bytes"],
+        "qq_file_batches": plan["batch_summaries"],
+    }
+    _write_qq_send_log(
+        package_id,
+        "prepare_only_file_batches_complete",
+        expected_file_count=len(video_paths),
+        confirmed_file_count=prepared_count,
+        selected_file_count=selected_file_count,
+        source_dirs=source_dirs,
+        qq_file_batch_max_bytes=plan["max_bytes"],
+        qq_video_total_bytes=plan["total_bytes"],
+        qq_file_batches=plan["batch_summaries"],
+    )
+    return result
+
+
+def _prepare_file_batch_via_chat_box(
+    batch: dict[str, Any],
+    *,
+    package_id: str,
+    expected_file_count: int,
+    confirmed_before_batch: int,
+) -> None:
+    batch_files = [Path(path) for path in batch["files"]]
+    batch_index = int(batch["batch_index"])
+    first_file_index = int(batch["start_file_index"])
+    _write_qq_send_log(
+        package_id,
+        "prepare_only_file_batch_start",
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        file_count=len(batch_files),
+        total_bytes=int(batch["total_bytes"]),
+        start_file_index=first_file_index,
+        end_file_index=int(batch["end_file_index"]),
+        file_names=[path.name for path in batch_files],
+    )
+    try:
+        _copy_files_to_clipboard(batch_files)
+    except QQAutomationError as exc:
+        _write_qq_send_log(
+            package_id,
+            "prepare_only_file_batch_clipboard_failed",
+            batch_index=batch_index,
+            expected_file_count=expected_file_count,
+            file_count=len(batch_files),
+            file_names=[path.name for path in batch_files],
+            error=str(exc),
+        )
+        raise QQAutomationError(
+            f"无法复制第 {batch_index} 批视频到剪贴板: {batch_files[0]} 等 {len(batch_files)} 个文件",
+            expected_file_count=expected_file_count,
+            confirmed_file_count=confirmed_before_batch,
+            failed_file=str(batch_files[0]) if batch_files else "",
+            failed_file_index=first_file_index,
+            failed_batch_index=batch_index,
+            qq_send_method=QQ_PREPARE_METHOD_NAS_FILE_URL_SIZED_BATCHES,
+            pasteboard_paths=exc.details.get("pasteboard_paths", []),
+        ) from exc
+
+    _focus_qq_chat_input()
+    pyautogui.hotkey("command", "v")
+    _wait_for_file_batch_ready(
+        batch_files,
+        package_id=package_id,
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        confirmed_before_batch=confirmed_before_batch,
+        first_file_index=first_file_index,
+    )
+    _assert_no_qq_file_batch_send_error(
+        package_id=package_id,
+        batch_index=batch_index,
+        phase="before_send",
+        video_paths=batch_files,
+        expected_file_count=expected_file_count,
+        confirmed_before_batch=confirmed_before_batch,
+        first_file_index=first_file_index,
+    )
+    _write_qq_send_log(
+        package_id,
+        "prepare_only_file_batch_ready",
+        batch_index=batch_index,
+        expected_file_count=expected_file_count,
+        confirmed_file_count=confirmed_before_batch + len(batch_files),
+        file_count=len(batch_files),
+        file_names=[path.name for path in batch_files],
+    )
 
 
 def _send_file_batch_via_chat_box(

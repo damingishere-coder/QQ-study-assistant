@@ -1,6 +1,87 @@
 # 开发记录
 
+## 2026-05-16
+
+### 1.0.0 正式版整理
+
+- `app/config.py` / `tests/test_send_packages.py`：服务版本升为 `1.0.0`，健康检查契约同步更新。
+- `README.md` / `README_LOCAL_RUN.md` / `NEXT_STEPS.md`：补齐 1.0 发布范围、当前验证结果和真实发送安全边界。
+- 1.0 主流程确认：今日资料包刷新、客户切换、发送前分批预检、单客户自动发送、“全部发送”队列、准备 QQ 后人工确认、Windows 安全回写和回写失败重试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`57 passed`。
+
+### Mac 页面恢复一键全部发送
+
+- `app/main.py`：恢复资料包 `POST /api/send-packages/{package_id}/send-qq` 和 `POST /api/send-packages/queue/start`，页面点击后可按客户顺序自动发送并回写 Windows；队列遇到第一个失败客户立即停止；“全部发送”队列现在只在整轮开始前断开一次龙猫 VPN，全部客户处理完或遇错停止后再恢复。
+- `app/qq_automation.py`：恢复资料包自动发送底层动作，按 1.9GB 分批写入文件 URL 剪贴板，确认当前批次后点击 QQ 文件发送按钮，全部视频发送后再发送话术；单客户自动发送仍独立管理 VPN，队列内客户发送复用队列外层 VPN 状态。
+- `app/templates/index.html` / `app/static/style.css`：发送台顶部新增“全部发送”按钮，客户卡片新增“自动发送”按钮和队列进度轮询；保留“准备 QQ”和人工成功/失败回写作为备用流程。
+- `tests/test_send_packages.py`：更新页面渲染、单客户自动发送、队列顺序发送、队列级 VPN 只包一次和视频确认失败停发回归测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`57 passed`。
+
 ## 2026-05-15
+
+### Windows 新接口和人工确认发送闭环
+
+- `app/main.py` / `app/models.py`：新增 `POST /api/qq/prepare-package`，接收 Windows 新版资料包 JSON 并落入本地队列；准备成功返回 `prepared_count`，准备失败会按 Windows 要求回写 `status=失败`、`error_message`、任务 ID、视频 ID 和视频标题。
+- `app/main.py`：新增 `POST /api/send-packages/{package_id}/manual-result`，人工确认成功后回写客户姓名、任务 ID、视频 ID、视频标题、发送时间和最终话术；成功回写前要求目标 QQ 和完整视频数量已确认，人工失败时回写失败原因。
+- `app/qq_automation.py`：新增 `prepare_qq_package_for_manual_send` 和 prepare-only 单批粘贴流程，只打开 QQ、确认客户、粘贴视频和话术，不点击 QQ 最终发送按钮；需要多批时停止准备并回写失败，避免为了连续批次自动点击 QQ 文件发送。
+- `app/main.py` / 页面：旧版单任务最终发送、资料包 `send-qq`、今日队列启动均改为 403 安全禁用；网页按钮改为“准备 QQ”“我已人工发送成功”“发送失败”。
+- `app/storage.py`：本地资料包状态支持 `prepare_only`、人工确认回写失败后的安全重试。
+- `tests/test_send_packages.py`：覆盖健康检查契约、新 prepare-package、失败回写、人工成功/失败回写、自动发送接口禁用和手动准备不触发最终发送。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`57 passed`。
+
+### NAS 分批发送预检和运行方法可见化
+
+- `app/qq_automation.py`：新增只读资料包发送计划构建，复用真实发送的 1.9GB 原序分批算法，只解析路径和读取文件大小，不激活 QQ、不写剪贴板。
+- `app/main.py` / 页面：`GET /api/health` 返回当前 QQ 资料包发送方法；新增 `GET /api/send-packages/{package_id}/send-plan`，页面资料卡显示发送前分批预检、总大小、批次数、上限和每批文件范围。
+- `tests/test_send_packages.py`：新增健康检查方法字段、8 个视频按大小拆成 2 批、预检读取失败不触发 QQ 发送的回归测试。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`56 passed`。
+
+### 今日发送台客户切换和卡片折叠
+
+- `app/templates/index.html` / `app/static/style.css`：页面标题显示当前资料日期；人工确认流程下方新增客户头像/姓名切换条，点击客户后只显示该客户资料卡片；非当前卡片同步使用 `hidden` 属性和样式隐藏，避免旧 CSS 缓存时列表不切换。
+- 客户资料卡片改为紧凑摘要，发送状态、回写详情和全部视频默认折叠，拉开客户选择区和资料卡间距，减少多客户列表滚动距离；队列发送仍按全部待发送客户处理。
+- `tests/test_send_packages.py`：新增首页渲染回归测试，覆盖客户 tab、非当前资料卡初始隐藏和 CSS 版本参数。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`53 passed`。
 
 ### QQ 视频按大小分批发送，避免闪传
 

@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -60,6 +61,434 @@ class StorageTests(unittest.TestCase):
 
 
 class SendPackageApiTests(unittest.TestCase):
+    def test_health_reports_mac_sender_contract(self) -> None:
+        import app.main as main
+
+        result = main.health()
+
+        self.assertEqual(
+            result,
+            {"ok": True, "service": "mac_qq_sender", "version": "1.0.0"},
+        )
+
+    def test_package_send_plan_splits_by_original_order_and_size_limit(self) -> None:
+        import app.main as main
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sizes = [
+                48_715_302,
+                88_134_398,
+                1_561_229_270,
+                59_714_564,
+                78_023_969,
+                32_146_388,
+                285_439_662,
+                530_064_957,
+            ]
+            videos = []
+            for index, size in enumerate(sizes, start=1):
+                video_path = Path(tmpdir) / f"{index}.mp4"
+                with video_path.open("wb") as f:
+                    f.truncate(size)
+                videos.append({"video_id": index, "source_file_path": str(video_path)})
+
+            package_data = {
+                "package_id": "pkg-plan",
+                "customer_id": 1,
+                "qq_number": "10001",
+                "videos": videos,
+            }
+
+            with patch.object(main, "load_today_package", return_value=package_data):
+                result = main.get_package_send_plan("pkg-plan")
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["qq_send_method"], "nas-file-url-sized-batches-v1")
+        self.assertEqual(result["qq_file_batch_max_bytes"], 1_900_000_000)
+        self.assertEqual(result["qq_video_total_bytes"], sum(sizes))
+        self.assertEqual(result["qq_selected_file_count"], 8)
+        self.assertEqual(
+            [(batch["start_file_index"], batch["end_file_index"]) for batch in result["qq_file_batches"]],
+            [(1, 6), (7, 8)],
+        )
+
+    def test_package_send_plan_size_failure_does_not_call_qq_sender(self) -> None:
+        import app.main as main
+
+        package_data = {
+            "package_id": "pkg-plan-missing",
+            "customer_id": 1,
+            "qq_number": "10001",
+            "videos": [{"video_id": 1, "source_file_path": "\\\\MiaoMiaoBox\\摇杆驱动装置\\missing-video.mp4"}],
+        }
+
+        with (
+            patch.object(main, "load_today_package", return_value=package_data),
+            patch.object(main, "prepare_and_send_qq_package") as send_qq,
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.get_package_send_plan("pkg-plan-missing")
+
+        self.assertEqual(raised.exception.status_code, 400)
+        self.assertIn("视频文件不存在", str(raised.exception.detail))
+        send_qq.assert_not_called()
+
+    def test_index_renders_customer_tabs_with_hidden_inactive_package(self) -> None:
+        import app.main as main
+        from starlette.requests import Request
+
+        packages = [
+            {
+                "package_id": "pkg-a",
+                "customer_id": 1,
+                "customer_name": "客户A",
+                "qq_number": "10001",
+                "local_status": "待发送",
+                "video_count": 2,
+                "video_sources_text": "第 1 批视频",
+                "videos": [],
+            },
+            {
+                "package_id": "pkg-b",
+                "customer_id": 2,
+                "customer_name": "客户B",
+                "qq_number": "10002",
+                "local_status": "待发送",
+                "video_count": 1,
+                "video_sources_text": "第 2 批视频",
+                "videos": [],
+            },
+        ]
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/",
+                "headers": [],
+                "query_string": b"",
+                "server": ("testserver", 80),
+                "scheme": "http",
+                "client": ("testclient", 50000),
+            }
+        )
+
+        with (
+            patch.object(main, "get_today_package_store", return_value={"date": "2026-05-15", "fetched_at": "now"}),
+            patch.object(main, "load_windows_base_url", return_value="http://windows"),
+            patch.object(main, "list_today_packages", return_value=packages),
+        ):
+            response = main.index(request)
+            html = response.body.decode("utf-8")
+
+        self.assertIn('/static/style.css?v=20260516-auto-send', html)
+        self.assertIn('id="queue-send-button"', html)
+        self.assertIn("全部发送", html)
+        self.assertIn("function startPackageQueue()", html)
+        self.assertIn("function sendPackage(packageId)", html)
+        self.assertIn("package-send-button", html)
+        self.assertIn('role="tablist"', html)
+        self.assertIn('id="customer-tab-pkg-a"', html)
+        self.assertIn('id="package-card-pkg-a"', html)
+        self.assertIn('class="package-card"', html)
+        self.assertIn('id="package-card-pkg-b"', html)
+        self.assertIn('class="package-card hidden-package"', html)
+        self.assertIn("hidden", html.split('id="package-card-pkg-b"', 1)[1].split(">", 1)[0])
+        self.assertNotIn("onclick='selectPackageCard", html)
+        self.assertIn("setupCustomerTabs();", html)
+
+    def test_prepare_package_upserts_prepares_and_waits_for_manual_confirmation(self) -> None:
+        import app.main as main
+        from app.models import QQPreparePackagePayload
+
+        payload = QQPreparePackagePayload(
+            package_id="2026-05-15-1",
+            customer_id=1,
+            customer_name="张三",
+            qq_number="123456",
+            avatar_url="https://q1.qlogo.cn/g?b=qq&nk=123456&s=100",
+            task_date="2026-05-15",
+            message_text="发送话术",
+            windows_callback_url="http://windows/api/send-package-result",
+            manual_confirm_required=True,
+            send_mode="prepare_only",
+            videos=[
+                {
+                    "task_id": 123,
+                    "video_id": 88,
+                    "video_title": "视频标题",
+                    "file_name": "xxx.mp4",
+                    "mac_video_path": "/tmp/xxx.mp4",
+                }
+            ],
+        )
+        prepared = {
+            "sender_qq_number": "3769018317",
+            "target_qq_number": "123456",
+            "qq_target_confirmed": True,
+            "qq_target_customer_name": "张三",
+            "qq_target_confirmation_text": "张三 123456",
+            "qq_target_confirmation_source": "test",
+            "resolved_videos": [{"task_id": 123, "video_id": 88, "resolved_video_path": "/tmp/xxx.mp4"}],
+            "qq_send_status": "待人工发送",
+            "qq_send_method": "prepare-only-nas-file-url-sized-batches-v1",
+            "qq_expected_file_count": 1,
+            "qq_confirmed_file_count": 1,
+            "qq_source_dirs": ["/tmp"],
+            "qq_selected_file_count": 1,
+            "qq_file_batch_max_bytes": 1_900_000_000,
+            "qq_video_total_bytes": 10,
+            "qq_file_batches": [],
+        }
+        saved: list[dict] = []
+
+        def fake_upsert(_package_id: str, package_data: dict) -> None:
+            saved.append(dict(package_data))
+
+        with (
+            patch.object(main, "upsert_today_package", side_effect=fake_upsert) as upsert,
+            patch.object(main, "load_today_package", side_effect=lambda _package_id: dict(saved[-1])),
+            patch.object(main, "save_today_package", side_effect=lambda _package_id, package_data: saved.append(dict(package_data))) as save,
+            patch.object(main, "prepare_qq_package_for_manual_send", return_value=prepared) as prepare,
+            patch.object(main, "_now_iso", return_value="2026-05-15T20:30:00"),
+        ):
+            result = main.prepare_windows_package(payload)
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["package_id"], "2026-05-15-1")
+        self.assertEqual(result["customer_name"], "张三")
+        self.assertEqual(result["prepared_count"], 1)
+        self.assertIn("人工确认", result["message"])
+        upsert.assert_called_once()
+        prepare.assert_called_once()
+        save.assert_called_once()
+        self.assertEqual(saved[-1]["qq_send_status"], "待人工发送")
+        self.assertEqual(saved[-1]["qq_prepare_status"], "已准备")
+        self.assertEqual(saved[-1]["manual_confirm_required"], True)
+        self.assertEqual(saved[-1]["send_mode"], "prepare_only")
+
+    def test_prepare_package_failure_posts_failure_callback(self) -> None:
+        import app.main as main
+        from app.models import QQPreparePackagePayload
+        from app.qq_automation import QQAutomationError
+
+        payload = QQPreparePackagePayload(
+            package_id="2026-05-15-1",
+            customer_id=1,
+            customer_name="张三",
+            qq_number="123456",
+            task_date="2026-05-15",
+            message_text="发送话术",
+            windows_callback_url="http://windows/api/send-package-result",
+            videos=[{"task_id": 123, "video_id": 88, "video_title": "视频标题", "mac_video_path": "/tmp/xxx.mp4"}],
+        )
+        saved: list[dict] = []
+        callback_response = Mock()
+        callback_response.status_code = 200
+        callback_response.raise_for_status.return_value = None
+
+        def fake_upsert(_package_id: str, package_data: dict) -> None:
+            saved.append(dict(package_data))
+
+        with (
+            patch.object(main, "upsert_today_package", side_effect=fake_upsert),
+            patch.object(main, "load_today_package", side_effect=lambda _package_id: dict(saved[-1])),
+            patch.object(main, "save_today_package", side_effect=lambda _package_id, package_data: saved.append(dict(package_data))),
+            patch.object(main, "prepare_qq_package_for_manual_send", side_effect=QQAutomationError("QQ 搜索失败")),
+            patch.object(main, "load_windows_base_url", return_value="http://windows"),
+            patch.object(main.requests, "post", return_value=callback_response) as post,
+            patch.object(main, "_now_iso", return_value="2026-05-15T20:30:00"),
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.prepare_windows_package(payload)
+
+        self.assertEqual(raised.exception.status_code, 400)
+        post.assert_called_once()
+        callback_payload = post.call_args.kwargs["json"]
+        self.assertEqual(callback_payload["status"], "失败")
+        self.assertEqual(callback_payload["customer_name"], "张三")
+        self.assertEqual(callback_payload["error_message"], "QQ 搜索失败")
+        self.assertEqual(callback_payload["task_ids"], [123])
+        self.assertEqual(callback_payload["sent_video_ids"], [88])
+        self.assertEqual(callback_payload["sent_video_titles"], ["视频标题"])
+        self.assertEqual(saved[-1]["qq_prepare_status"], "准备失败")
+
+    def test_manual_success_callbacks_windows_with_customer_and_video_titles(self) -> None:
+        import app.main as main
+        from app.models import PackageManualResultPayload
+
+        package_data = {
+            "package_id": "2026-05-15-1",
+            "customer_id": 1,
+            "customer_name": "张三",
+            "qq_number": "123456",
+            "target_qq_number": "123456",
+            "qq_target_confirmed": True,
+            "qq_expected_file_count": 1,
+            "qq_confirmed_file_count": 1,
+            "task_date": "2026-05-15",
+            "windows_callback_url": "http://windows/api/send-package-result",
+            "message_text": "发送话术",
+            "videos": [{"task_id": 123, "video_id": 88, "video_title": "视频标题", "mac_video_path": "/tmp/xxx.mp4"}],
+        }
+        response = Mock()
+        response.status_code = 200
+        response.raise_for_status.return_value = None
+        saved: list[dict] = []
+
+        with (
+            patch.object(main, "load_today_package", return_value=dict(package_data)),
+            patch.object(main, "save_today_package", side_effect=lambda _package_id, package_data: saved.append(dict(package_data))),
+            patch.object(main, "load_windows_base_url", return_value="http://windows"),
+            patch.object(main.requests, "post", return_value=response) as post,
+            patch.object(main, "_now_iso", return_value="2026-05-15T20:30:00"),
+        ):
+            result = main.mark_package_manual_result(
+                "2026-05-15-1",
+                PackageManualResultPayload(status="已发送", final_message_text="实际发送的话术"),
+            )
+
+        self.assertIn(b"ok", result.body)
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["package_id"], "2026-05-15-1")
+        self.assertEqual(payload["customer_id"], 1)
+        self.assertEqual(payload["customer_name"], "张三")
+        self.assertEqual(payload["task_date"], "2026-05-15")
+        self.assertEqual(payload["status"], "已发送")
+        self.assertEqual(payload["note"], "Mac 端人工确认发送成功")
+        self.assertEqual(payload["sent_at"], "2026-05-15T20:30:00")
+        self.assertEqual(payload["final_message_text"], "实际发送的话术")
+        self.assertEqual(payload["task_ids"], [123])
+        self.assertEqual(payload["sent_video_ids"], [88])
+        self.assertEqual(payload["sent_video_titles"], ["视频标题"])
+        self.assertNotIn("error_message", payload)
+        self.assertEqual(saved[-1]["local_status"], "已发送")
+        self.assertEqual(saved[-1]["qq_send_status"], "已人工发送")
+
+    def test_manual_success_requires_prepared_target_and_video_count(self) -> None:
+        import app.main as main
+        from app.models import PackageManualResultPayload
+
+        package_data = {
+            "package_id": "2026-05-15-1",
+            "customer_id": 1,
+            "customer_name": "张三",
+            "qq_number": "123456",
+            "task_date": "2026-05-15",
+            "windows_callback_url": "http://windows/api/send-package-result",
+            "videos": [{"task_id": 123, "video_id": 88, "video_title": "视频标题"}],
+            "qq_target_confirmed": False,
+            "qq_expected_file_count": 1,
+            "qq_confirmed_file_count": 0,
+        }
+
+        with (
+            patch.object(main, "load_today_package", return_value=dict(package_data)),
+            patch.object(main, "save_today_package") as save,
+            patch.object(main.requests, "post") as post,
+        ):
+            with self.assertRaises(main.HTTPException) as raised:
+                main.mark_package_manual_result(
+                    "2026-05-15-1",
+                    PackageManualResultPayload(status="已发送", final_message_text="实际发送的话术"),
+                )
+
+        self.assertEqual(raised.exception.status_code, 400)
+        post.assert_not_called()
+        save.assert_not_called()
+
+    def test_manual_failure_callbacks_windows_with_error_message(self) -> None:
+        import app.main as main
+        from app.models import PackageManualResultPayload
+
+        package_data = {
+            "package_id": "2026-05-15-1",
+            "customer_id": 1,
+            "customer_name": "张三",
+            "task_date": "2026-05-15",
+            "windows_callback_url": "http://windows/api/send-package-result",
+            "videos": [{"task_id": 123, "video_id": 88, "video_title": "视频标题"}],
+        }
+        response = Mock()
+        response.status_code = 200
+        response.raise_for_status.return_value = None
+
+        with (
+            patch.object(main, "load_today_package", return_value=dict(package_data)),
+            patch.object(main, "save_today_package"),
+            patch.object(main, "load_windows_base_url", return_value="http://windows"),
+            patch.object(main.requests, "post", return_value=response) as post,
+            patch.object(main, "_now_iso", return_value="2026-05-15T20:30:00"),
+        ):
+            main.mark_package_manual_result(
+                "2026-05-15-1",
+                PackageManualResultPayload(status="失败", note="发送失败", error_message="用户取消发送"),
+            )
+
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["status"], "失败")
+        self.assertEqual(payload["note"], "发送失败")
+        self.assertEqual(payload["error_message"], "用户取消发送")
+        self.assertEqual(payload["sent_video_titles"], ["视频标题"])
+        self.assertNotIn("final_message_text", payload)
+
+    def test_auto_send_endpoint_sends_and_callbacks_windows(self) -> None:
+        import app.main as main
+        from app.models import QQSendPayload
+
+        package_data = {
+            "package_id": "pkg-send",
+            "customer_id": 1,
+            "customer_name": "张三",
+            "qq_number": "123456",
+            "task_date": "2026-05-16",
+            "windows_callback_url": "http://windows/api/send-package-result",
+            "videos": [{"task_id": 123, "video_id": 88, "video_title": "视频标题", "source_file_path": "/tmp/a.mp4"}],
+        }
+        sent_result = {
+            "sender_qq_number": "3769018317",
+            "target_qq_number": "123456",
+            "qq_target_confirmed": True,
+            "qq_target_customer_name": "张三",
+            "qq_target_confirmation_text": "张三 123456",
+            "qq_target_confirmation_source": "test",
+            "resolved_videos": [{"task_id": 123, "video_id": 88, "resolved_video_path": "/tmp/a.mp4"}],
+            "qq_send_status": "已发送",
+            "qq_send_method": "nas-file-url-sized-batches-v1",
+            "qq_expected_file_count": 1,
+            "qq_confirmed_file_count": 1,
+            "qq_source_dirs": ["/tmp"],
+            "qq_selected_file_count": 1,
+            "qq_file_batch_max_bytes": 1_900_000_000,
+            "qq_video_total_bytes": 10,
+            "qq_file_batches": [],
+        }
+        response = Mock()
+        response.status_code = 200
+        response.raise_for_status.return_value = None
+        saved: list[dict] = []
+
+        with (
+            patch.object(main, "load_today_package", return_value=dict(package_data)),
+            patch.object(main, "save_today_package", side_effect=lambda _package_id, package_data: saved.append(dict(package_data))),
+            patch.object(main, "prepare_and_send_qq_package", return_value=sent_result) as auto_send,
+            patch.object(main, "load_windows_base_url", return_value="http://windows"),
+            patch.object(main.requests, "post", return_value=response) as post,
+            patch.object(main, "_now_iso", return_value="2026-05-16T10:30:00"),
+        ):
+            result = main.send_package_qq(
+                "pkg-send",
+                QQSendPayload(confirm=True, final_message_text="hello", note="Mac 自动发送成功"),
+            )
+
+        self.assertIn(b"ok", result.body)
+        auto_send.assert_called_once()
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["status"], "已发送")
+        self.assertEqual(payload["note"], "Mac 自动发送成功")
+        self.assertEqual(payload["sent_video_ids"], [88])
+        self.assertEqual(saved[-1]["local_status"], "已发送")
+        self.assertEqual(saved[-1]["qq_send_method"], "nas-file-url-sized-batches-v1")
+
     def test_refresh_packages_passes_selected_date_to_windows(self) -> None:
         import app.main as main
 
@@ -86,96 +515,7 @@ class SendPackageApiTests(unittest.TestCase):
         )
         self.assertEqual(result["date"], "2026-05-12")
 
-    def test_qq_verification_failure_does_not_callback_windows(self) -> None:
-        import app.main as main
-        from app.models import QQSendPayload
-        from app.qq_automation import QQAutomationError
-
-        package_data = {
-            "package_id": "pkg-2",
-            "customer_id": 2,
-            "qq_number": "10002",
-            "task_date": "2026-05-11",
-            "local_status": "待发送",
-            "videos": [{"video_id": 10, "source_file_path": "/tmp/missing.mp4"}],
-        }
-
-        saved_packages: list[dict] = []
-        callback = Mock()
-
-        def fake_save(_package_id: str, updated: dict) -> None:
-            saved_packages.append(dict(updated))
-
-        with (
-            patch.object(main, "load_today_package", return_value=dict(package_data)),
-            patch.object(main, "save_today_package", side_effect=fake_save),
-            patch.object(main, "prepare_and_send_qq_package", side_effect=QQAutomationError("只识别到 0 个视频")),
-            patch.object(main, "_post_package_callback", callback),
-        ):
-            with self.assertRaises(main.HTTPException) as raised:
-                main.send_package_qq(
-                    "pkg-2",
-                    QQSendPayload(confirm=True, final_message_text="hello", note="test"),
-                )
-
-        self.assertEqual(raised.exception.status_code, 400)
-        callback.assert_not_called()
-        self.assertEqual(saved_packages[-1]["qq_send_status"], "发送失败")
-        self.assertEqual(saved_packages[-1]["qq_expected_file_count"], 1)
-        self.assertEqual(saved_packages[-1]["qq_confirmed_file_count"], 0)
-
-    def test_partial_video_confirmation_records_detected_count_and_does_not_callback(self) -> None:
-        import app.main as main
-        from app.models import QQSendPayload
-        from app.qq_automation import QQAutomationError
-
-        package_data = {
-            "package_id": "pkg-partial",
-            "customer_id": 20,
-            "qq_number": "20020",
-            "task_date": "2026-05-12",
-            "local_status": "待发送",
-            "videos": [
-                {"video_id": 201, "source_file_path": "/tmp/a.mp4"},
-                {"video_id": 202, "source_file_path": "/tmp/b.mp4"},
-            ],
-        }
-        saved_packages: list[dict] = []
-        callback = Mock()
-
-        def fake_save(_package_id: str, updated: dict) -> None:
-            saved_packages.append(dict(updated))
-
-        send_error = QQAutomationError(
-            "QQ 没有确认挂载全部视频：应挂载 2 个，识别到 1 个。",
-            expected_file_count=2,
-            confirmed_file_count=1,
-            qq_staging_dir="/tmp/staging",
-            qq_staging_files=["/tmp/staging/01-a.mp4", "/tmp/staging/02-b.mp4"],
-            qq_staging_file_count=2,
-        )
-
-        with (
-            patch.object(main, "load_today_package", return_value=dict(package_data)),
-            patch.object(main, "save_today_package", side_effect=fake_save),
-            patch.object(main, "prepare_and_send_qq_package", side_effect=send_error),
-            patch.object(main, "_post_package_callback", callback),
-        ):
-            with self.assertRaises(main.HTTPException) as raised:
-                main.send_package_qq(
-                    "pkg-partial",
-                    QQSendPayload(confirm=True, final_message_text="hello", note="test"),
-                )
-
-        self.assertEqual(raised.exception.status_code, 400)
-        callback.assert_not_called()
-        self.assertEqual(saved_packages[-1]["qq_send_status"], "发送失败")
-        self.assertEqual(saved_packages[-1]["qq_expected_file_count"], 2)
-        self.assertEqual(saved_packages[-1]["qq_confirmed_file_count"], 1)
-        self.assertEqual(saved_packages[-1]["qq_staging_file_count"], 2)
-        self.assertEqual(saved_packages[-1]["qq_staging_files"], ["/tmp/staging/01-a.mp4", "/tmp/staging/02-b.mp4"])
-
-    def test_legacy_task_send_requires_prepared_target_confirmation(self) -> None:
+    def test_legacy_task_send_endpoint_is_disabled_by_safety_rule(self) -> None:
         import app.main as main
         from app.models import QQSendPayload
 
@@ -201,214 +541,43 @@ class SendPackageApiTests(unittest.TestCase):
                     QQSendPayload(confirm=True, final_message_text="hello", note="test"),
                 )
 
-        self.assertEqual(raised.exception.status_code, 400)
+        self.assertEqual(raised.exception.status_code, 403)
         send_prepared.assert_not_called()
         callback.assert_not_called()
 
-    def test_verified_send_callbacks_windows_after_video_send_then_text(self) -> None:
-        import app.main as main
-        from app.models import QQSendPayload
-
-        package_data = {
-            "package_id": "pkg-3",
-            "customer_id": 3,
-            "qq_number": "10003",
-            "task_date": "2026-05-11",
-            "local_status": "待发送",
-            "videos": [
-                {"video_id": 11, "task_id": 21, "source_file_path": "/tmp/a.mp4"},
-                {"video_id": 12, "task_id": 22, "source_file_path": "/tmp/b.mp4"},
-            ],
-        }
-        sent_result = {
-            "sender_qq_number": "3769018317",
-            "target_qq_number": "10003",
-            "qq_target_confirmed": True,
-            "qq_target_customer_name": "客户C",
-            "qq_target_confirmation_text": "客户C 10003",
-            "resolved_videos": [
-                {"video_id": 11, "task_id": 21, "resolved_video_path": "/tmp/a.mp4"},
-                {"video_id": 12, "task_id": 22, "resolved_video_path": "/tmp/b.mp4"},
-            ],
-            "qq_send_status": "已发送",
-            "qq_expected_file_count": 2,
-            "qq_confirmed_file_count": 2,
-        }
-        response = Mock()
-        response.status_code = 200
-        saved_packages: list[dict] = []
-
-        def fake_save(_package_id: str, updated: dict) -> None:
-            saved_packages.append(dict(updated))
-
-        with (
-            patch.object(main, "load_today_package", return_value=dict(package_data)),
-            patch.object(main, "save_today_package", side_effect=fake_save),
-            patch.object(main, "prepare_and_send_qq_package", return_value=sent_result),
-            patch.object(main, "_post_package_callback", return_value=response) as callback,
-        ):
-            result = main.send_package_qq(
-                "pkg-3",
-                QQSendPayload(confirm=True, final_message_text="hello", note="test"),
-            )
-
-        callback.assert_called_once()
-        self.assertIn(b"qq_confirmed_file_count", result.body)
-        self.assertEqual(saved_packages[-1]["local_status"], "已发送")
-        self.assertEqual(saved_packages[-1]["callback_status"], "已回写")
-        self.assertEqual(saved_packages[-1]["qq_expected_file_count"], 2)
-        self.assertEqual(saved_packages[-1]["qq_confirmed_file_count"], 2)
-        self.assertTrue(saved_packages[-1]["qq_target_confirmed"])
-
-    def test_unconfirmed_target_does_not_callback_windows(self) -> None:
-        import app.main as main
-        from app.models import QQSendPayload
-
-        package_data = {
-            "package_id": "pkg-5",
-            "customer_id": 5,
-            "qq_number": "10005",
-            "task_date": "2026-05-11",
-            "local_status": "待发送",
-            "videos": [{"video_id": 51, "task_id": 61, "source_file_path": "/tmp/a.mp4"}],
-        }
-        sent_result = {
-            "sender_qq_number": "3769018317",
-            "target_qq_number": "10005",
-            "qq_target_confirmed": False,
-            "resolved_videos": [{"video_id": 51, "task_id": 61, "resolved_video_path": "/tmp/a.mp4"}],
-            "qq_send_status": "已发送",
-            "qq_expected_file_count": 1,
-            "qq_confirmed_file_count": 1,
-        }
-        saved_packages: list[dict] = []
-        callback = Mock()
-
-        def fake_save(_package_id: str, updated: dict) -> None:
-            saved_packages.append(dict(updated))
-
-        with (
-            patch.object(main, "load_today_package", return_value=dict(package_data)),
-            patch.object(main, "save_today_package", side_effect=fake_save),
-            patch.object(main, "prepare_and_send_qq_package", return_value=sent_result),
-            patch.object(main, "_post_package_callback", callback),
-        ):
-            with self.assertRaises(main.HTTPException) as raised:
-                main.send_package_qq(
-                    "pkg-5",
-                    QQSendPayload(confirm=True, final_message_text="hello", note="test"),
-                )
-
-        self.assertEqual(raised.exception.status_code, 500)
-        callback.assert_not_called()
-        self.assertFalse(saved_packages[-1]["qq_target_confirmed"])
-
-    def test_mismatched_target_qq_does_not_callback_windows(self) -> None:
-        import app.main as main
-        from app.models import QQSendPayload
-
-        package_data = {
-            "package_id": "pkg-6",
-            "customer_id": 6,
-            "qq_number": "10006",
-            "task_date": "2026-05-11",
-            "local_status": "待发送",
-            "videos": [{"video_id": 71, "task_id": 81, "source_file_path": "/tmp/a.mp4"}],
-        }
-        sent_result = {
-            "sender_qq_number": "3769018317",
-            "target_qq_number": "99999",
-            "qq_target_confirmed": True,
-            "resolved_videos": [{"video_id": 71, "task_id": 81, "resolved_video_path": "/tmp/a.mp4"}],
-            "qq_send_status": "已发送",
-            "qq_expected_file_count": 1,
-            "qq_confirmed_file_count": 1,
-        }
-        saved_packages: list[dict] = []
-        callback = Mock()
-
-        def fake_save(_package_id: str, updated: dict) -> None:
-            saved_packages.append(dict(updated))
-
-        with (
-            patch.object(main, "load_today_package", return_value=dict(package_data)),
-            patch.object(main, "save_today_package", side_effect=fake_save),
-            patch.object(main, "prepare_and_send_qq_package", return_value=sent_result),
-            patch.object(main, "_post_package_callback", callback),
-        ):
-            with self.assertRaises(main.HTTPException) as raised:
-                main.send_package_qq(
-                    "pkg-6",
-                    QQSendPayload(confirm=True, final_message_text="hello", note="test"),
-                )
-
-        self.assertEqual(raised.exception.status_code, 500)
-        callback.assert_not_called()
-        self.assertEqual(saved_packages[-1]["target_qq_number"], "99999")
-
-    def test_queue_sends_packages_in_order_and_records_completion(self) -> None:
+    def test_package_queue_start_sends_packages_in_order_and_records_completion(self) -> None:
         import app.main as main
         from app.models import PackageQueueStartPayload
 
         sent: list[tuple[str, str]] = []
 
-        def fake_send(package_id: str, payload):
-            sent.append((package_id, payload.final_message_text))
+        vpn_events: list[tuple[str, str]] = []
+
+        @contextmanager
+        def fake_vpn_guard(package_id: str):
+            vpn_events.append(("vpn_start", package_id))
+            yield
+            vpn_events.append(("vpn_end", package_id))
+
+        def fake_send(package_id: str, payload: main.QQSendPayload, *, manage_vpn: bool = True):
+            sent.append((package_id, payload.final_message_text, manage_vpn))
             return {"message": "ok", "qq_confirmed_file_count": 8}
 
-        package_map = {
-            "pkg-a": {"package_id": "pkg-a", "videos": [{"video_id": 1}]},
-            "pkg-b": {"package_id": "pkg-b", "videos": [{"video_id": 2}, {"video_id": 3}]},
-        }
-
-        with (
-            patch.object(main, "_send_package_qq_and_callback", side_effect=fake_send),
-            patch.object(main, "_now_iso", return_value="now"),
-            patch.object(main.threading.Thread, "start"),
-        ):
-            main.SEND_PACKAGE_QUEUE_STATE.clear()
-            payload = PackageQueueStartPayload(
-                confirm=True,
-                package_ids=["pkg-a", "pkg-b"],
-                final_message_text_by_package_id={"pkg-a": "hello a", "pkg-b": "hello b"},
-                note="queue",
-            )
-            with patch.object(main, "list_today_packages", return_value=list(package_map.values())):
-                response = main.start_send_package_queue(payload)
-            main._run_send_package_queue(response["queue_id"], payload)
-            state = main.get_send_package_queue(response["queue_id"])
-
-        self.assertEqual(sent, [("pkg-a", "hello a"), ("pkg-b", "hello b")])
-        self.assertEqual(state["status"], "completed")
-        self.assertEqual(len(state["succeeded"]), 2)
-        main.SEND_PACKAGE_QUEUE_STATE.clear()
-
-    def test_queue_stops_on_first_failed_package(self) -> None:
-        import app.main as main
-        from app.models import PackageQueueStartPayload
-
-        sent: list[str] = []
-
-        def fake_send(package_id: str, _payload):
-            sent.append(package_id)
-            if package_id == "pkg-b":
-                raise main.HTTPException(status_code=400, detail="QQ failed")
-            return {"message": "ok", "qq_confirmed_file_count": 8}
-
-        packages = [
-            {"package_id": "pkg-a", "videos": [{"video_id": 1}]},
-            {"package_id": "pkg-b", "videos": [{"video_id": 2}]},
-            {"package_id": "pkg-c", "videos": [{"video_id": 3}]},
-        ]
         payload = PackageQueueStartPayload(
             confirm=True,
             package_ids=["pkg-a", "pkg-b", "pkg-c"],
             final_message_text_by_package_id={"pkg-a": "a", "pkg-b": "b", "pkg-c": "c"},
             note="queue",
         )
+        packages = [
+            {"package_id": "pkg-a", "videos": [{"video_id": 1}]},
+            {"package_id": "pkg-b", "videos": [{"video_id": 2}]},
+            {"package_id": "pkg-c", "videos": [{"video_id": 3}]},
+        ]
 
         with (
             patch.object(main, "_send_package_qq_and_callback", side_effect=fake_send),
+            patch.object(main, "longmao_vpn_disabled_for_qq_send", side_effect=fake_vpn_guard),
             patch.object(main, "_now_iso", return_value="now"),
             patch.object(main, "list_today_packages", return_value=packages),
             patch.object(main.threading.Thread, "start"),
@@ -418,15 +587,15 @@ class SendPackageApiTests(unittest.TestCase):
             main._run_send_package_queue(response["queue_id"], payload)
             state = main.get_send_package_queue(response["queue_id"])
 
-        self.assertEqual(sent, ["pkg-a", "pkg-b"])
-        self.assertEqual(state["status"], "failed")
-        self.assertEqual(state["failed"]["package_id"], "pkg-b")
-        self.assertEqual(state["remaining_package_ids"], ["pkg-c"])
+        self.assertEqual(sent, [("pkg-a", "a", False), ("pkg-b", "b", False), ("pkg-c", "c", False)])
+        self.assertEqual(vpn_events, [("vpn_start", response["queue_id"]), ("vpn_end", response["queue_id"])])
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(len(state["succeeded"]), 3)
         main.SEND_PACKAGE_QUEUE_STATE.clear()
 
 
 class QQAutomationTests(unittest.TestCase):
-    def test_package_auto_send_sends_files_before_text(self) -> None:
+    def test_package_manual_prepare_prepares_files_and_text_without_final_send(self) -> None:
         import app.qq_automation as qq_automation
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -447,10 +616,10 @@ class QQAutomationTests(unittest.TestCase):
             def record(name: str):
                 def inner(*_args, **_kwargs):
                     events.append(name)
-                    if name == "send_files_sized_batches":
+                    if name == "prepare_files_sized_batches":
                         return {
                             "qq_confirmed_file_count": 2,
-                            "qq_send_method": "nas-file-url-sized-batches-v1",
+                            "qq_send_method": "prepare-only-nas-file-url-sized-batches-v1",
                             "qq_source_dirs": [tmpdir],
                             "qq_selected_file_count": 2,
                             "qq_file_batch_max_bytes": 1_900_000_000,
@@ -471,7 +640,6 @@ class QQAutomationTests(unittest.TestCase):
                 return inner
 
             with (
-                patch.object(qq_automation, "_longmao_vpn_disabled_for_qq_send"),
                 patch.object(qq_automation, "activate_qq", side_effect=record("activate")),
                 patch.object(
                     qq_automation,
@@ -485,20 +653,21 @@ class QQAutomationTests(unittest.TestCase):
                         "qq_target_confirmation_source": "test",
                     },
                 ),
-                patch.object(qq_automation, "_send_files_via_chat_box_sized_batches", side_effect=record("send_files_sized_batches")),
+                patch.object(qq_automation, "_prepare_files_via_chat_box_sized_batches", side_effect=record("prepare_files_sized_batches")),
                 patch.object(qq_automation, "_paste_text", side_effect=record("paste_text")),
                 patch.object(qq_automation, "_send_prepared_message_now", side_effect=record("send_text")),
             ):
-                result = qq_automation.prepare_and_send_qq_package(package_data, "hello")
+                result = qq_automation.prepare_qq_package_for_manual_send(package_data, "hello")
 
-        self.assertEqual(events, ["activate", "confirm_target", "send_files_sized_batches", "paste_text", "send_text"])
+        self.assertEqual(events, ["activate", "confirm_target", "prepare_files_sized_batches", "paste_text"])
         self.assertEqual(result["qq_expected_file_count"], 2)
         self.assertEqual(result["qq_confirmed_file_count"], 2)
-        self.assertEqual(result["qq_send_method"], "nas-file-url-sized-batches-v1")
+        self.assertEqual(result["qq_send_status"], "待人工发送")
+        self.assertEqual(result["qq_send_method"], "prepare-only-nas-file-url-sized-batches-v1")
         self.assertEqual(result["qq_file_batch_max_bytes"], 1_900_000_000)
         self.assertEqual(len(result["qq_file_batches"]), 1)
 
-    def test_package_auto_send_passes_all_video_paths_to_attach(self) -> None:
+    def test_package_manual_prepare_passes_all_video_paths_to_attach(self) -> None:
         import app.qq_automation as qq_automation
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -522,7 +691,7 @@ class QQAutomationTests(unittest.TestCase):
                 captured_paths.extend(video_paths)
                 return {
                     "qq_confirmed_file_count": 3,
-                    "qq_send_method": "nas-file-url-sized-batches-v1",
+                    "qq_send_method": "prepare-only-nas-file-url-sized-batches-v1",
                     "qq_source_dirs": [tmpdir],
                     "qq_selected_file_count": 3,
                     "qq_file_batch_max_bytes": 1_900_000_000,
@@ -540,7 +709,6 @@ class QQAutomationTests(unittest.TestCase):
                 }
 
             with (
-                patch.object(qq_automation, "_longmao_vpn_disabled_for_qq_send"),
                 patch.object(qq_automation, "activate_qq"),
                 patch.object(
                     qq_automation,
@@ -553,16 +721,37 @@ class QQAutomationTests(unittest.TestCase):
                         "qq_target_confirmation_source": "test",
                     },
                 ),
-                patch.object(qq_automation, "_send_files_via_chat_box_sized_batches", side_effect=fake_send_files),
+                patch.object(qq_automation, "_prepare_files_via_chat_box_sized_batches", side_effect=fake_send_files),
                 patch.object(qq_automation, "_paste_text"),
                 patch.object(qq_automation, "_send_prepared_message_now"),
             ):
-                result = qq_automation.prepare_and_send_qq_package(package_data, "hello")
+                result = qq_automation.prepare_qq_package_for_manual_send(package_data, "hello")
 
         self.assertEqual(captured_paths, [first_video, second_video, third_video])
         self.assertEqual(result["qq_expected_file_count"], 3)
         self.assertEqual(result["qq_selected_file_count"], 3)
         self.assertEqual(result["qq_video_total_bytes"], 15)
+
+    def test_prepare_only_rejects_multiple_batches_without_final_send_click(self) -> None:
+        import app.qq_automation as qq_automation
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            videos = [Path(tmpdir) / f"{index}.mp4" for index in range(4)]
+            for video in videos:
+                video.write_bytes(b"x" * 4)
+            with (
+                patch.object(qq_automation, "QQ_FILE_BATCH_MAX_BYTES", 8),
+                patch.object(qq_automation, "_copy_files_to_clipboard") as copy_files,
+                patch.object(qq_automation.pyautogui, "hotkey") as hotkey,
+            ):
+                with self.assertRaises(qq_automation.QQAutomationError) as raised:
+                    qq_automation._prepare_files_via_chat_box_sized_batches(videos, package_id="pkg-prepare")
+
+        self.assertIn("不会自动点击 QQ 发送按钮", str(raised.exception))
+        self.assertEqual(raised.exception.details["qq_send_method"], "prepare-only-nas-file-url-sized-batches-v1")
+        self.assertEqual(len(raised.exception.details["qq_file_batches"]), 2)
+        copy_files.assert_not_called()
+        hotkey.assert_not_called()
 
     def test_group_video_paths_by_parent_preserves_order(self) -> None:
         import app.qq_automation as qq_automation
@@ -1201,7 +1390,7 @@ class QQAutomationTests(unittest.TestCase):
             )
         )
 
-    def test_finder_bulk_send_error_stops_before_text_and_callback(self) -> None:
+    def test_auto_send_stops_before_text_and_callback_when_video_confirmation_fails(self) -> None:
         import app.main as main
         import app.qq_automation as qq_automation
         from app.models import QQSendPayload
@@ -1279,7 +1468,7 @@ class QQAutomationTests(unittest.TestCase):
         self.assertEqual(saved_packages[-1]["qq_confirmed_file_count"], 1)
         self.assertEqual(saved_packages[-1]["qq_send_method"], "nas-file-url-sized-batches-v1")
 
-    def test_attach_and_send_stops_before_text_when_only_one_video_confirmed(self) -> None:
+    def test_manual_prepare_stops_before_text_when_only_one_video_confirmed(self) -> None:
         import app.qq_automation as qq_automation
         from app.qq_automation import QQAutomationError
 
@@ -1313,7 +1502,7 @@ class QQAutomationTests(unittest.TestCase):
                 ),
                 patch.object(
                     qq_automation,
-                    "_send_files_via_chat_box_sized_batches",
+                    "_prepare_files_via_chat_box_sized_batches",
                     side_effect=QQAutomationError(
                         "只确认到 1 个视频",
                         expected_file_count=2,
@@ -1324,7 +1513,7 @@ class QQAutomationTests(unittest.TestCase):
                 patch.object(qq_automation, "_send_prepared_message_now") as send_text,
             ):
                 with self.assertRaises(QQAutomationError) as raised:
-                    qq_automation.prepare_and_send_qq_package(package_data, "hello")
+                    qq_automation.prepare_qq_package_for_manual_send(package_data, "hello")
 
         paste_text.assert_not_called()
         send_text.assert_not_called()

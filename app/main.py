@@ -3,6 +3,7 @@ import subprocess
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
 
@@ -26,8 +27,10 @@ from .models import (
     CallbackRetryPayload,
     PackageCallbackPayload,
     PackageListResponse,
+    PackageManualResultPayload,
     PackageQueueStartPayload,
     QQPreparePayload,
+    QQPreparePackagePayload,
     QQSendPayload,
     TaskListResponse,
     TaskResultPayload,
@@ -36,9 +39,12 @@ from .models import (
 )
 from .qq_automation import (
     QQAutomationError,
+    build_package_send_plan,
+    longmao_vpn_disabled_for_qq_send,
     prepare_and_send_qq_package,
     prepare_qq_message,
     prepare_qq_package,
+    prepare_qq_package_for_manual_send,
     resolve_video_path,
     send_prepared_message,
 )
@@ -54,6 +60,7 @@ from .storage import (
     save_task,
     save_today_package,
     save_today_packages,
+    upsert_today_package,
     save_windows_base_url,
     video_file_path,
 )
@@ -120,7 +127,19 @@ def _read_upload_bytes(upload: UploadFile) -> bytes:
 
 
 def _now_iso() -> str:
-    return datetime.now(LOCAL_TIMEZONE).isoformat()
+    return datetime.now(LOCAL_TIMEZONE).replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def _format_bytes(size_bytes: Any) -> str:
+    try:
+        value = int(size_bytes or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value < 1_000_000:
+        return f"{value / 1_000:.1f} KB"
+    if value < 1_000_000_000:
+        return f"{value / 1_000_000:.1f} MB"
+    return f"{value / 1_000_000_000:.3f} GB"
 
 
 def _windows_url(windows_base_url: str, path: str) -> str:
@@ -164,6 +183,20 @@ def _sent_video_ids(package_data: dict[str, Any]) -> list[int]:
     return sent_ids
 
 
+def _sent_video_titles(package_data: dict[str, Any]) -> list[str]:
+    titles: list[str] = []
+    videos = package_data.get("videos")
+    if not isinstance(videos, list):
+        return titles
+    for video in videos:
+        if not isinstance(video, dict):
+            continue
+        title = str(video.get("video_title") or video.get("file_name") or "").strip()
+        if title:
+            titles.append(title)
+    return titles
+
+
 def _task_ids(package_data: dict[str, Any]) -> list[int]:
     task_ids: list[int] = []
     videos = package_data.get("videos")
@@ -185,6 +218,52 @@ def _default_callback_url(package_data: dict[str, Any], windows_base_url: str) -
     return _windows_url(windows_base_url, "/api/send-package-result")
 
 
+def _decorate_send_plan_for_display(plan: dict[str, Any]) -> dict[str, Any]:
+    decorated = dict(plan)
+    decorated["qq_file_batch_max_text"] = _format_bytes(plan.get("qq_file_batch_max_bytes"))
+    decorated["qq_video_total_text"] = _format_bytes(plan.get("qq_video_total_bytes"))
+    decorated["qq_file_batch_count"] = len(plan.get("qq_file_batches") or [])
+
+    videos = []
+    for video in plan.get("videos") or []:
+        decorated_video = dict(video)
+        decorated_video["size_text"] = _format_bytes(video.get("size_bytes"))
+        videos.append(decorated_video)
+    decorated["videos"] = videos
+
+    batches = []
+    for batch in plan.get("qq_file_batches") or []:
+        decorated_batch = dict(batch)
+        decorated_batch["total_text"] = _format_bytes(batch.get("total_bytes"))
+        batches.append(decorated_batch)
+    decorated["qq_file_batches"] = batches
+    return decorated
+
+
+def _package_send_plan_response(package_data: dict[str, Any]) -> dict[str, Any]:
+    plan = build_package_send_plan(package_data)
+    decorated = _decorate_send_plan_for_display(plan)
+    return {
+        "ok": True,
+        "package_id": str(package_data.get("package_id") or ""),
+        **decorated,
+    }
+
+
+def _packages_with_send_plans(packages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    decorated_packages = []
+    for package in packages:
+        decorated = dict(package)
+        try:
+            decorated["send_plan"] = _package_send_plan_response(package)
+            decorated["send_plan_error"] = ""
+        except QQAutomationError as exc:
+            decorated["send_plan"] = None
+            decorated["send_plan_error"] = str(exc)
+        decorated_packages.append(decorated)
+    return decorated_packages
+
+
 def _build_package_callback_payload(
     package_data: dict[str, Any],
     *,
@@ -192,6 +271,7 @@ def _build_package_callback_payload(
     note: str,
     sent_at: str,
     final_message_text: str | None,
+    error_message: str | None = None,
 ) -> PackageCallbackPayload:
     package_id = package_data.get("package_id")
     if package_id is None or str(package_id) == "":
@@ -206,22 +286,168 @@ def _build_package_callback_payload(
     return PackageCallbackPayload(
         package_id=str(package_id),
         customer_id=customer_id,
+        customer_name=str(package_data.get("customer_name") or ""),
         task_date=task_date,
         status=status,
         note=note,
+        error_message=error_message,
         sent_at=sent_at,
         final_message_text=final_message_text,
-        sent_video_ids=_sent_video_ids(package_data),
         task_ids=_task_ids(package_data),
+        sent_video_ids=_sent_video_ids(package_data),
+        sent_video_titles=_sent_video_titles(package_data),
     )
 
 
 def _post_package_callback(package_data: dict[str, Any], payload: PackageCallbackPayload) -> requests.Response:
     windows_base_url = load_windows_base_url()
     callback_url = _default_callback_url(package_data, windows_base_url)
-    response = requests.post(callback_url, json=payload.model_dump(), timeout=15)
+    response = requests.post(callback_url, json=payload.model_dump(exclude_none=True), timeout=15)
     response.raise_for_status()
     return response
+
+
+def _normalize_uploaded_package(payload: QQPreparePackagePayload) -> dict[str, Any]:
+    package_data = payload.model_dump()
+    package_data["package_id"] = str(package_data["package_id"])
+    package_data["date"] = package_data["task_date"]
+    package_data["local_status"] = DEFAULT_LOCAL_STATUS
+    package_data["callback_status"] = ""
+    package_data["last_callback_error"] = ""
+    package_data["qq_send_status"] = "待准备"
+    package_data["qq_prepare_status"] = ""
+    package_data["final_message_text"] = package_data.get("message_text") or ""
+    package_data["manual_confirm_required"] = True
+    package_data["send_mode"] = "prepare_only"
+    videos = []
+    for index, video in enumerate(package_data.get("videos") or [], start=1):
+        if not isinstance(video, dict):
+            raise HTTPException(status_code=400, detail=f"第 {index} 个视频必须是 JSON 对象")
+        video_item = dict(video)
+        video_item.setdefault("source_file_path", video_item.get("mac_video_path") or "")
+        video_item.setdefault("file_name", Path(str(video_item.get("mac_video_path") or video_item.get("source_file_path") or "")).name)
+        videos.append(video_item)
+    if not videos:
+        raise HTTPException(status_code=400, detail="资料包 videos 不能为空")
+    package_data["videos"] = videos
+    return package_data
+
+
+def _save_package_prepare_failure(
+    package_id: str,
+    package_data: dict[str, Any],
+    *,
+    exc: Exception,
+    prepared_at: str,
+    final_message_text: str,
+) -> None:
+    error_details = getattr(exc, "details", {})
+    package_data["local_status"] = DEFAULT_LOCAL_STATUS
+    package_data["qq_prepare_status"] = "准备失败"
+    package_data["qq_send_status"] = "准备失败"
+    package_data["qq_send_error"] = str(exc)
+    package_data["qq_send_attempt_at"] = prepared_at
+    package_data["final_message_text"] = final_message_text
+    package_data["manual_confirm_required"] = True
+    package_data["send_mode"] = "prepare_only"
+    package_data["qq_expected_file_count"] = _safe_int(error_details.get("expected_file_count")) or len(package_data.get("videos") or [])
+    package_data["qq_confirmed_file_count"] = (
+        _safe_int(error_details.get("confirmed_file_count"))
+        if error_details.get("confirmed_file_count") is not None
+        else (_safe_int(package_data.get("qq_confirmed_file_count")) or 0)
+    )
+    for source_key, target_key in (
+        ("qq_send_method", "qq_send_method"),
+        ("qq_source_dirs", "qq_source_dirs"),
+        ("qq_selected_file_count", "qq_selected_file_count"),
+        ("qq_file_batch_max_bytes", "qq_file_batch_max_bytes"),
+        ("qq_video_total_bytes", "qq_video_total_bytes"),
+        ("qq_file_batches", "qq_file_batches"),
+        ("failed_batch_index", "qq_failed_batch_index"),
+        ("failed_file_index", "qq_failed_file_index"),
+        ("target_qq_number", "target_qq_number"),
+        ("confirmation_text", "qq_target_confirmation_text"),
+    ):
+        if error_details.get(source_key) is not None:
+            package_data[target_key] = error_details.get(source_key)
+    save_today_package(package_id, package_data)
+
+
+def _save_manual_prepare_success(
+    package_id: str,
+    package_data: dict[str, Any],
+    *,
+    prepared: dict[str, Any],
+    prepared_at: str,
+    final_message_text: str,
+) -> None:
+    package_data["local_status"] = DEFAULT_LOCAL_STATUS
+    package_data["qq_prepare_status"] = "已准备"
+    package_data["qq_prepared_at"] = prepared_at
+    package_data["qq_send_status"] = "待人工发送"
+    package_data["final_message_text"] = final_message_text
+    package_data["resolved_videos"] = prepared["resolved_videos"]
+    package_data["target_qq_number"] = prepared["target_qq_number"]
+    package_data["sender_qq_number"] = prepared["sender_qq_number"]
+    package_data["qq_target_confirmed"] = prepared.get("qq_target_confirmed")
+    package_data["qq_target_customer_name"] = prepared.get("qq_target_customer_name") or package_data.get("customer_name") or ""
+    package_data["qq_target_confirmation_text"] = prepared.get("qq_target_confirmation_text") or ""
+    package_data["qq_target_confirmation_source"] = prepared.get("qq_target_confirmation_source") or ""
+    package_data["qq_auto_send_version"] = ""
+    package_data["qq_send_method"] = prepared.get("qq_send_method") or "prepare_only"
+    package_data["qq_expected_file_count"] = prepared.get("qq_expected_file_count") or len(package_data.get("videos") or [])
+    package_data["qq_confirmed_file_count"] = prepared.get("qq_confirmed_file_count") or 0
+    package_data["qq_source_dirs"] = prepared.get("qq_source_dirs") or []
+    package_data["qq_selected_file_count"] = prepared.get("qq_selected_file_count") or 0
+    package_data["qq_file_batch_max_bytes"] = prepared.get("qq_file_batch_max_bytes") or 0
+    package_data["qq_video_total_bytes"] = prepared.get("qq_video_total_bytes") or 0
+    package_data["qq_file_batches"] = prepared.get("qq_file_batches") or []
+    package_data["qq_failed_batch_index"] = None
+    package_data["qq_failed_file_index"] = None
+    package_data["qq_send_error"] = ""
+    package_data["manual_confirm_required"] = True
+    package_data["send_mode"] = "prepare_only"
+    save_today_package(package_id, package_data)
+
+
+def _post_failure_callback_best_effort(
+    package_data: dict[str, Any],
+    *,
+    note: str,
+    error_message: str,
+    sent_at: str,
+) -> str:
+    try:
+        callback_payload = _build_package_callback_payload(
+            package_data,
+            status="失败",
+            note=note,
+            sent_at=sent_at,
+            final_message_text=None,
+            error_message=error_message,
+        )
+        _post_package_callback(package_data, callback_payload)
+    except Exception as callback_exc:
+        return str(callback_exc)
+    return ""
+
+
+def _validate_manual_success_ready(package_data: dict[str, Any]) -> None:
+    if not package_data.get("qq_target_confirmed"):
+        raise HTTPException(status_code=400, detail="资料包尚未完成目标 QQ 确认，不能回写 Windows 为已发送。")
+    if _digits_only(package_data.get("target_qq_number")) != _digits_only(package_data.get("qq_number")):
+        raise HTTPException(status_code=400, detail="资料包记录的目标 QQ 与客户 QQ 不一致，不能回写 Windows 为已发送。")
+    expected_count = len(package_data.get("videos") or [])
+    prepared_expected_count = _safe_int(package_data.get("qq_expected_file_count")) or expected_count
+    confirmed_count = _safe_int(package_data.get("qq_confirmed_file_count")) or 0
+    if expected_count <= 0 or prepared_expected_count != expected_count or confirmed_count != expected_count:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"资料包视频数量未完整确认：应准备 {expected_count} 个，"
+                f"记录应准备 {prepared_expected_count} 个，已确认 {confirmed_count} 个，不能回写 Windows 为已发送。"
+            ),
+        )
 
 
 @app.get("/api/health")
@@ -340,6 +566,19 @@ def refresh_today_send_packages(windows_base_url: str | None = None, date: str |
     }
 
 
+@app.get("/api/send-packages/{package_id}/send-plan")
+def get_package_send_plan(package_id: str) -> dict[str, Any]:
+    try:
+        package_data = load_today_package(package_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    try:
+        return _package_send_plan_response(package_data)
+    except QQAutomationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/tasks")
 def upload_task(task_json: str = Form(...), video_file: UploadFile = File(...)) -> dict[str, Any]:
     task_data = _parse_task_json(task_json)
@@ -360,7 +599,7 @@ def upload_task(task_json: str = Form(...), video_file: UploadFile = File(...)) 
         "ok": True,
         "task_id": task_data["task_id"],
         "mac_video_path": str(target_video_path),
-        "message": "任务已保存到 Mac",
+        "message": "任务已保存到 Mac 队列",
     }
 
 
@@ -477,6 +716,13 @@ def prepare_task_qq(task_id: int, payload: QQPreparePayload) -> dict[str, Any]:
 
 @app.post("/api/tasks/{task_id}/send-qq")
 def send_task_qq(task_id: int, payload: QQSendPayload) -> JSONResponse:
+    raise HTTPException(
+        status_code=403,
+        detail="安全规则已禁用服务端自动点击 QQ 最终发送按钮。请在 QQ 中人工发送后用结果回写接口确认。",
+    )
+
+
+def _send_task_qq_legacy(task_id: int, payload: QQSendPayload) -> JSONResponse:
     if not payload.confirm:
         raise HTTPException(status_code=400, detail="confirm 必须为 true，才允许执行 QQ 最终发送")
 
@@ -524,38 +770,108 @@ def prepare_package_qq(package_id: str, payload: QQPreparePayload) -> dict[str, 
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     try:
-        prepared = prepare_qq_package(package_data, payload.final_message_text)
+        prepared = prepare_qq_package_for_manual_send(package_data, payload.final_message_text)
     except QQAutomationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"准备 QQ 资料包发送失败: {exc}") from exc
 
-    package_data["final_message_text"] = payload.final_message_text
-    package_data["resolved_videos"] = prepared["resolved_videos"]
-    package_data["target_qq_number"] = prepared["target_qq_number"]
-    package_data["sender_qq_number"] = prepared["sender_qq_number"]
-    package_data["qq_target_confirmed"] = prepared.get("qq_target_confirmed")
-    package_data["qq_target_customer_name"] = prepared.get("qq_target_customer_name") or package_data.get("customer_name") or ""
-    package_data["qq_target_confirmation_text"] = prepared.get("qq_target_confirmation_text") or ""
-    package_data["qq_target_confirmation_source"] = prepared.get("qq_target_confirmation_source") or ""
-    package_data["qq_expected_file_count"] = prepared.get("qq_expected_file_count") or len(package_data.get("videos") or [])
-    package_data["qq_confirmed_file_count"] = prepared.get("qq_confirmed_file_count") or 0
-    package_data["qq_staging_dir"] = prepared.get("qq_staging_dir") or ""
-    package_data["qq_staging_file_count"] = prepared.get("qq_staging_file_count") or 0
-    package_data["qq_staging_files"] = [
-        video.get("qq_staging_path")
-        for video in prepared.get("resolved_videos", [])
-        if isinstance(video, dict) and video.get("qq_staging_path")
-    ]
-    package_data["qq_prepare_status"] = "已准备"
-    package_data["qq_prepared_at"] = _now_iso()
-    save_today_package(package_id, package_data)
+    _save_manual_prepare_success(
+        package_id,
+        package_data,
+        prepared=prepared,
+        prepared_at=_now_iso(),
+        final_message_text=payload.final_message_text,
+    )
 
     return {
         "ok": True,
         "package_id": package_id,
-        "message": "QQ 已准备好，请在 QQ 中核对话术和全部视频后再确认发送",
+        "customer_name": package_data.get("customer_name") or "",
+        "prepared_count": prepared.get("qq_confirmed_file_count") or len(package_data.get("videos") or []),
+        "message": "已准备发送，请在 Mac 端人工确认 QQ 最终发送",
         **prepared,
+    }
+
+
+@app.post("/api/qq/prepare-package")
+def prepare_windows_package(payload: QQPreparePackagePayload) -> dict[str, Any]:
+    package_data = _normalize_uploaded_package(payload)
+    package_id = str(package_data["package_id"])
+    upsert_today_package(package_id, package_data)
+    final_message_text = package_data.get("message_text") or ""
+    prepared_at = _now_iso()
+
+    try:
+        prepared = prepare_qq_package_for_manual_send(package_data, final_message_text)
+    except QQAutomationError as exc:
+        try:
+            current_package = load_today_package(package_id)
+        except FileNotFoundError:
+            current_package = package_data
+        _save_package_prepare_failure(
+            package_id,
+            current_package,
+            exc=exc,
+            prepared_at=prepared_at,
+            final_message_text=final_message_text,
+        )
+        callback_error = _post_failure_callback_best_effort(
+            current_package,
+            note="Mac 端准备 QQ 发送失败",
+            error_message=str(exc),
+            sent_at=prepared_at,
+        )
+        if callback_error:
+            current_package["last_callback_error"] = callback_error
+            current_package["last_callback_attempt_at"] = prepared_at
+            save_today_package(package_id, current_package)
+        detail = f"准备 QQ 资料包发送失败: {exc}"
+        if callback_error:
+            detail = f"{detail}；同时回写 Windows 失败: {callback_error}"
+        raise HTTPException(status_code=400, detail=detail) from exc
+    except Exception as exc:
+        try:
+            current_package = load_today_package(package_id)
+        except FileNotFoundError:
+            current_package = package_data
+        _save_package_prepare_failure(
+            package_id,
+            current_package,
+            exc=exc,
+            prepared_at=prepared_at,
+            final_message_text=final_message_text,
+        )
+        callback_error = _post_failure_callback_best_effort(
+            current_package,
+            note="Mac 端准备 QQ 发送失败",
+            error_message=str(exc),
+            sent_at=prepared_at,
+        )
+        if callback_error:
+            current_package["last_callback_error"] = callback_error
+            current_package["last_callback_attempt_at"] = prepared_at
+            save_today_package(package_id, current_package)
+        detail = f"准备 QQ 资料包发送失败: {exc}"
+        if callback_error:
+            detail = f"{detail}；同时回写 Windows 失败: {callback_error}"
+        raise HTTPException(status_code=500, detail=detail) from exc
+
+    current_package = load_today_package(package_id)
+    _save_manual_prepare_success(
+        package_id,
+        current_package,
+        prepared=prepared,
+        prepared_at=prepared_at,
+        final_message_text=final_message_text,
+    )
+
+    return {
+        "ok": True,
+        "package_id": package_id,
+        "customer_name": package_data.get("customer_name") or "",
+        "prepared_count": prepared.get("qq_confirmed_file_count") or len(package_data.get("videos") or []),
+        "message": "已准备发送，请在 Mac 端人工确认 QQ 最终发送",
     }
 
 
@@ -657,7 +973,12 @@ def _save_package_send_failure(
     save_today_package(package_id, package_data)
 
 
-def _send_package_qq_and_callback(package_id: str, payload: QQSendPayload) -> dict[str, Any]:
+def _send_package_qq_and_callback(
+    package_id: str,
+    payload: QQSendPayload,
+    *,
+    manage_vpn: bool = True,
+) -> dict[str, Any]:
     try:
         package_data = load_today_package(package_id)
     except FileNotFoundError as exc:
@@ -665,7 +986,7 @@ def _send_package_qq_and_callback(package_id: str, payload: QQSendPayload) -> di
 
     sent_at = _now_iso()
     try:
-        sent_result = prepare_and_send_qq_package(package_data, payload.final_message_text)
+        sent_result = prepare_and_send_qq_package(package_data, payload.final_message_text, manage_vpn=manage_vpn)
     except QQAutomationError as exc:
         _save_package_send_failure(package_id, package_data, exc=exc, sent_at=sent_at, final_message_text=payload.final_message_text)
         raise HTTPException(status_code=400, detail=f"QQ 自动发送失败，未回写 Windows: {exc}") from exc
@@ -776,6 +1097,72 @@ def send_package_qq(package_id: str, payload: QQSendPayload) -> JSONResponse:
     return JSONResponse(_send_package_qq_and_callback(package_id, payload))
 
 
+@app.post("/api/send-packages/{package_id}/manual-result")
+def mark_package_manual_result(package_id: str, payload: PackageManualResultPayload) -> JSONResponse:
+    if payload.status not in {"已发送", "失败"}:
+        raise HTTPException(status_code=400, detail="status 必须是 已发送 或 失败")
+
+    try:
+        package_data = load_today_package(package_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    final_message_text = payload.final_message_text or package_data.get("final_message_text") or package_data.get("message_text") or ""
+    sent_at = _now_iso()
+    if payload.status == "已发送":
+        _validate_manual_success_ready(package_data)
+        note = payload.note or "Mac 端人工确认发送成功"
+        error_message = None
+    else:
+        note = payload.note or "Mac 端人工确认发送失败"
+        error_message = payload.error_message or note
+
+    callback_payload = _build_package_callback_payload(
+        package_data,
+        status=payload.status,
+        note=note,
+        sent_at=sent_at,
+        final_message_text=final_message_text if payload.status == "已发送" else None,
+        error_message=error_message,
+    )
+    try:
+        response = _post_package_callback(package_data, callback_payload)
+    except requests.RequestException as exc:
+        package_data["last_callback_error"] = str(exc)
+        package_data["last_callback_attempt_at"] = sent_at
+        package_data["last_note"] = note
+        package_data["final_message_text"] = final_message_text
+        if payload.status == "已发送":
+            package_data["qq_send_status"] = "人工确认已发送，回写失败"
+        else:
+            package_data["qq_send_status"] = "人工确认失败，回写失败"
+            package_data["qq_send_error"] = error_message
+        save_today_package(package_id, package_data)
+        raise HTTPException(status_code=502, detail=f"回写 Windows 失败: {exc}") from exc
+
+    package_data["local_status"] = payload.status
+    package_data["callback_status"] = "已回写"
+    package_data["last_callback_error"] = ""
+    package_data["last_callback_attempt_at"] = sent_at
+    package_data["last_note"] = note
+    package_data["last_sent_at"] = sent_at
+    package_data["final_message_text"] = final_message_text
+    package_data["qq_send_status"] = "已人工发送" if payload.status == "已发送" else "人工确认失败"
+    if payload.status == "失败":
+        package_data["qq_send_error"] = error_message
+    save_today_package(package_id, package_data)
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "package_id": package_id,
+            "status": payload.status,
+            "callback_status_code": response.status_code,
+            "message": "人工确认结果已回写 Windows",
+        }
+    )
+
+
 def _queue_snapshot() -> dict[str, Any]:
     with QUEUE_LOCK:
         return dict(SEND_PACKAGE_QUEUE_STATE)
@@ -796,48 +1183,73 @@ def _run_send_package_queue(queue_id: str, payload: PackageQueueStartPayload) ->
     succeeded: list[dict[str, Any]] = []
     failed: dict[str, Any] | None = None
     package_ids = [str(package_id) for package_id in payload.package_ids]
-    for index, package_id in enumerate(package_ids):
-        remaining = package_ids[index + 1 :]
-        _set_queue_state(current_package_id=package_id, remaining_package_ids=remaining)
-        final_message_text = payload.final_message_text_by_package_id.get(package_id) or ""
-        if not final_message_text.strip():
-            failed = {
-                "package_id": package_id,
+    try:
+        with longmao_vpn_disabled_for_qq_send(queue_id):
+            for index, package_id in enumerate(package_ids):
+                remaining = package_ids[index + 1 :]
+                _set_queue_state(current_package_id=package_id, remaining_package_ids=remaining)
+                final_message_text = payload.final_message_text_by_package_id.get(package_id) or ""
+                if not final_message_text.strip():
+                    failed = {
+                        "package_id": package_id,
+                        "status_code": 400,
+                        "error": "资料包缺少最终发送话术，队列已停止。",
+                    }
+                    _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
+                    return
+                try:
+                    result = _send_package_qq_and_callback(
+                        package_id,
+                        QQSendPayload(confirm=True, final_message_text=final_message_text, note=payload.note),
+                        manage_vpn=False,
+                    )
+                except HTTPException as exc:
+                    failed = {
+                        "package_id": package_id,
+                        "status_code": exc.status_code,
+                        "error": str(exc.detail),
+                    }
+                    _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
+                    return
+                except Exception as exc:
+                    failed = {
+                        "package_id": package_id,
+                        "status_code": 500,
+                        "error": str(exc),
+                    }
+                    _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
+                    return
+
+                succeeded.append(
+                    {
+                        "package_id": package_id,
+                        "message": result.get("message"),
+                        "qq_confirmed_file_count": result.get("qq_confirmed_file_count"),
+                    }
+                )
+                _set_queue_state(succeeded=succeeded)
+    except QQAutomationError as exc:
+        _set_queue_state(
+            status="failed",
+            failed={
+                "package_id": None,
                 "status_code": 400,
-                "error": "资料包缺少最终发送话术，队列已停止。",
-            }
-            _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
-            return
-        try:
-            result = _send_package_qq_and_callback(
-                package_id,
-                QQSendPayload(confirm=True, final_message_text=final_message_text, note=payload.note),
-            )
-        except HTTPException as exc:
-            failed = {
-                "package_id": package_id,
-                "status_code": exc.status_code,
-                "error": str(exc.detail),
-            }
-            _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
-            return
-        except Exception as exc:
-            failed = {
-                "package_id": package_id,
+                "error": str(exc),
+            },
+            remaining_package_ids=package_ids,
+        )
+        return
+    except Exception as exc:
+        _set_queue_state(
+            status="failed",
+            failed={
+                "package_id": None,
                 "status_code": 500,
                 "error": str(exc),
-            }
-            _set_queue_state(status="failed", failed=failed, remaining_package_ids=remaining)
-            return
-
-        succeeded.append(
-            {
-                "package_id": package_id,
-                "message": result.get("message"),
-                "qq_confirmed_file_count": result.get("qq_confirmed_file_count"),
-            }
+            },
+            remaining_package_ids=package_ids,
         )
-        _set_queue_state(succeeded=succeeded)
+        return
 
     _set_queue_state(
         status="completed",
@@ -910,16 +1322,10 @@ def retry_package_callback(package_id: str, payload: CallbackRetryPayload) -> JS
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if package_data.get("qq_auto_send_version") not in PACKAGE_QQ_RETRY_ALLOWED_VERSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail="这个资料包不是新版 NAS 自动发送流程产生的记录，不能直接重试回写。请重新点击“自动发送这个客户资料包”，避免把未完整发送的视频误标为已完成。",
-        )
-
     if not package_data.get("qq_target_confirmed"):
         raise HTTPException(
             status_code=400,
-            detail="这个资料包没有记录到“目标 QQ 已确认”，不能直接重试回写。请重新自动发送，系统会先按资料包 QQ 号搜索并确认客户。",
+            detail="这个资料包没有记录到“目标 QQ 已确认”，不能直接重试回写。请重新准备 QQ，并由人工确认最终发送结果。",
         )
 
     expected_count = len(package_data.get("videos") or [])
@@ -927,7 +1333,7 @@ def retry_package_callback(package_id: str, payload: CallbackRetryPayload) -> JS
     if expected_count <= 0 or confirmed_count != expected_count:
         raise HTTPException(
             status_code=400,
-            detail=f"资料包发送数量未确认完整：应发送 {expected_count} 个，记录为 {confirmed_count} 个。请重新自动发送，不要只重试回写。",
+            detail=f"资料包视频数量未确认完整：应准备 {expected_count} 个，记录为 {confirmed_count} 个。请重新准备 QQ，并由人工确认最终发送结果。",
         )
 
     sent_at = str(package_data.get("last_sent_at") or _now_iso())
@@ -1007,12 +1413,13 @@ def open_task_file(task_id: int) -> dict[str, Any]:
 def index(request: Request) -> HTMLResponse:
     package_store = get_today_package_store()
     windows_base_url = load_windows_base_url()
+    packages = _packages_with_send_plans(list_today_packages())
     return templates.TemplateResponse(
         request=request,
         name="index.html",
         context={
             "request": request,
-            "packages": list_today_packages(),
+            "packages": packages,
             "package_date": package_store.get("date") or "",
             "selected_package_date": package_store.get("date") or datetime.now(LOCAL_TIMEZONE).date().isoformat(),
             "last_refresh_error": package_store.get("last_refresh_error") or "",

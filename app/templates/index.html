@@ -3,17 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>QQ 学习资料自动分发助手 - Mac 发送服务</title>
-    <link rel="stylesheet" href="/static/style.css" />
+    <title>QQ 学习资料发送助手 - Mac 发送服务</title>
+    <link rel="stylesheet" href="/static/style.css?v=20260516-auto-send" />
   </head>
   <body>
     <main class="page">
       <section class="hero">
         <div>
           <p class="eyebrow">Mac 发送服务</p>
-          <h1>今日客户资料包发送台</h1>
+          <h1>
+            今日客户资料包发送台
+            <span class="hero-date">{{ selected_package_date | replace('-', '/') }}</span>
+          </h1>
           <p class="intro">
-            默认从 Windows 局域网 API 拉取今日客户资料包，一个客户一张卡片。
+            默认从 Windows 局域网 API 拉取今日客户资料包，一个客户一张卡片；也可以直接在 Mac 上按顺序发送全部待发送客户。
           </p>
         </div>
         <div class="hero-actions">
@@ -41,7 +44,7 @@
           <button type="button" onclick="saveWindowsConfig()">保存地址</button>
           <button type="button" onclick="checkWindowsHealth()">检查连接</button>
           <button type="button" class="success" onclick="refreshTodayPackages()">刷新今日名单</button>
-          <button type="button" class="warning" id="queue-send-button" onclick="startPackageQueue()">发送今日待发送队列</button>
+          <button type="button" class="warning" id="queue-send-button" onclick="startPackageQueue()">全部发送</button>
         </div>
 
         <dl class="endpoint-list">
@@ -72,21 +75,56 @@
         </p>
       </section>
 
-      <section class="notice">
-        <strong>人工确认流程：</strong>
-        核对客户、QQ 号、话术和全部视频 → 点击“自动发送这个客户资料包”或“发送今日待发送队列” → 系统先按资料包 QQ 号搜索并确认客户 → 通过 Finder 从 NAS 一次批量复制同目录视频并粘贴到 QQ → 只有目标客户和全部视频都确认后才发送话术并回写 Windows。
-        如果 QQ 视频确认失败，不会发送话术，也不会回写 Windows；如果仅回写失败，只能“重试回写”，不会重复发送 QQ。
+              <section class="notice">
+        <strong>发送流程：</strong>
+        核对客户、QQ 号、话术和全部视频 → 点击“全部发送”或单个客户的“自动发送” → 系统按页面顺序逐个搜索并确认客户 QQ、粘贴视频、点击 QQ 发送、发送话术并回写 Windows。
+        队列遇到第一个失败客户会立即停止，后续客户不会继续发送；如果只想先打开 QQ 粘贴内容，仍可使用“准备 QQ”备用流程。
       </section>
+
+      {% if packages %}
+        <section class="customer-switcher" aria-label="客户切换">
+          <div class="customer-switcher-header">
+            <div>
+              <p class="eyebrow">今日客户</p>
+              <h2>选择客户</h2>
+            </div>
+            <span class="customer-count">{{ packages | length }} 位客户</span>
+          </div>
+          <div class="customer-tabs" role="tablist" aria-label="选择客户资料包">
+            {% for package in packages %}
+              <button
+                type="button"
+                id="customer-tab-{{ package.package_id }}"
+                class="customer-tab{% if loop.first %} active{% endif %}"
+                data-target-package="{{ package.package_id }}"
+                role="tab"
+                aria-controls="package-card-{{ package.package_id }}"
+                aria-selected="{{ 'true' if loop.first else 'false' }}"
+              >
+                <span class="customer-avatar" aria-hidden="true">{{ (package.customer_name or '客') | first }}</span>
+                <span class="customer-tab-text">
+                  <span class="customer-name">{{ package.customer_name or '未命名客户' }}</span>
+                  <span class="customer-meta">QQ: {{ package.qq_number or '-' }}</span>
+                </span>
+              </button>
+            {% endfor %}
+          </div>
+        </section>
+      {% endif %}
 
       <section class="package-list">
         {% if packages %}
           {% for package in packages %}
             <article
-              class="package-card"
+              id="package-card-{{ package.package_id }}"
+              class="package-card{% if not loop.first %} hidden-package{% endif %}"
+              role="tabpanel"
+              aria-labelledby="customer-tab-{{ package.package_id }}"
               data-package-id="{{ package.package_id }}"
               data-local-status="{{ package.local_status }}"
               data-can-retry-callback="{{ 'true' if package.can_retry_callback else 'false' }}"
               data-video-count="{{ package.video_count }}"
+              {% if not loop.first %}hidden{% endif %}
             >
               <header class="package-header">
                 <div>
@@ -99,70 +137,134 @@
                 <span class="status status-{{ package.local_status | replace(' ', '-') }}">{{ package.local_status }}</span>
               </header>
 
-              <dl class="package-meta">
-                <div>
-                  <dt>视频数量</dt>
-                  <dd>资料包 {{ package.video_count }} 个</dd>
+              <div class="package-compact-meta">
+                <div class="package-compact-main">
+                  <span>客户</span>
+                  <strong>{{ package.customer_name or '未命名客户' }}</strong>
+                  <small>QQ: {{ package.qq_number or '-' }}</small>
                 </div>
                 <div>
-                  <dt>批次/来源</dt>
-                  <dd>{{ package.video_sources_text }}</dd>
+                  <span>视频</span>
+                  <strong>{{ package.video_count }} 个</strong>
+                  <small>{{ package.video_sources_text }}</small>
                 </div>
                 <div>
-                  <dt>客户 ID</dt>
-                  <dd>{{ package.customer_id or '-' }}</dd>
+                  <span>QQ 发送</span>
+                  <strong>{{ package.qq_send_status or '未发送' }}</strong>
+                  <small>{{ package.local_status }}</small>
                 </div>
                 <div>
-                  <dt>回写地址</dt>
-                  <dd class="mono">{{ package.windows_callback_url or default_callback_url }}</dd>
-                </div>
-                <div>
-                  <dt>QQ 发送状态</dt>
-                  <dd>{{ package.qq_send_status or '未发送' }}</dd>
-                </div>
-                <div>
-                  <dt>目标 QQ 校验</dt>
-                  <dd>
-                    {% if package.qq_target_confirmed %}
-                      已确认 {{ package.target_qq_number or package.qq_number }}
-                    {% else %}
-                      发送前自动校验
-                    {% endif %}
-                  </dd>
-                </div>
-                <div>
-                  <dt>视频确认</dt>
-                  <dd class="{% if package.qq_video_confirmation_incomplete %}danger-text{% endif %}">
+                  <span>视频确认</span>
+                  <strong class="{% if package.qq_video_confirmation_incomplete %}danger-text{% endif %}">
                     {% if package.qq_expected_file_count %}
-                      QQ 已确认 {{ package.qq_confirmed_file_count or 0 }} / {{ package.qq_expected_file_count }}
+                      {{ package.qq_confirmed_file_count or 0 }} / {{ package.qq_expected_file_count }}
                     {% else %}
                       未确认
                     {% endif %}
-                  </dd>
+                  </strong>
+                  <small>{% if package.qq_target_confirmed %}目标已确认{% else %}发送前校验{% endif %}</small>
                 </div>
-                <div>
-                  <dt>临时发送目录</dt>
-                  <dd>
-                    {% if package.qq_file_batches %}
-                      {{ package.qq_file_batches | length }} 批 / {{ package.qq_selected_file_count or 0 }} 个 NAS 文件
-                    {% elif package.qq_source_dirs %}
-                      {{ package.qq_selected_file_count or 0 }} 个 NAS 文件 / {{ package.qq_source_dirs | length }} 个目录
-                    {% elif package.qq_staging_file_count %}
-                      {{ package.qq_staging_file_count }} 个文件
+              </div>
+
+              <details class="package-detail-panel">
+                <summary>发送状态和回写详情</summary>
+                <dl class="package-meta">
+                  <div>
+                    <dt>客户 ID</dt>
+                    <dd>{{ package.customer_id or '-' }}</dd>
+                  </div>
+                  <div>
+                    <dt>回写地址</dt>
+                    <dd class="mono">{{ package.windows_callback_url or default_callback_url }}</dd>
+                  </div>
+                  <div>
+                    <dt>目标 QQ 校验</dt>
+                    <dd>
+                      {% if package.qq_target_confirmed %}
+                        已确认 {{ package.target_qq_number or package.qq_number }}
+                      {% else %}
+                        发送前自动校验
+                      {% endif %}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>剪贴板批次</dt>
+                    <dd>
+                      {% if package.qq_file_batches %}
+                        {{ package.qq_file_batches | length }} 批 / {{ package.qq_selected_file_count or 0 }} 个 NAS 文件
+                      {% elif package.qq_source_dirs %}
+                        {{ package.qq_selected_file_count or 0 }} 个 NAS 文件 / {{ package.qq_source_dirs | length }} 个目录
+                      {% elif package.qq_staging_file_count %}
+                        {{ package.qq_staging_file_count }} 个文件
+                      {% else %}
+                        未创建
+                      {% endif %}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>回写状态</dt>
+                    <dd>{{ package.callback_status or '未回写' }}</dd>
+                  </div>
+                  <div>
+                    <dt>最后发送</dt>
+                    <dd>{{ package.last_sent_at or '-' }}</dd>
+                  </div>
+                </dl>
+              </details>
+
+              {% if package.avatar_url %}
+                <div class="customer-profile-strip">
+                  <img src="{{ package.avatar_url }}" alt="{{ package.customer_name or '客户' }}头像" />
+                  <div>
+                    <strong>{{ package.customer_name or '未命名客户' }}</strong>
+                    <span>QQ: {{ package.qq_number or '-' }}</span>
+                  </div>
+                </div>
+              {% endif %}
+
+              <section class="send-plan-panel">
+                <div class="send-plan-header">
+                  <div>
+                    <div class="message-title">发送前分批预检</div>
+                    {% if package.send_plan %}
+                      <p>{{ package.send_plan.qq_file_batch_count }} 批 / 总 {{ package.send_plan.qq_video_total_text }} / 上限 {{ package.send_plan.qq_file_batch_max_text }}</p>
                     {% else %}
-                      未创建
+                      <p>暂时无法读取 NAS 视频大小。</p>
                     {% endif %}
-                  </dd>
+                  </div>
+                  <a class="plan-link" href="/api/send-packages/{{ package.package_id | urlencode }}/send-plan" target="_blank" rel="noreferrer">查看 JSON</a>
                 </div>
-                <div>
-                  <dt>回写状态</dt>
-                  <dd>{{ package.callback_status or '未回写' }}</dd>
-                </div>
-                <div>
-                  <dt>最后发送</dt>
-                  <dd>{{ package.last_sent_at or '-' }}</dd>
-                </div>
-              </dl>
+                {% if package.send_plan %}
+                  <div class="send-plan-meta">
+                    <div>
+                      <span>发送方法</span>
+                      <strong>{{ package.send_plan.qq_send_method }}</strong>
+                    </div>
+                    <div>
+                      <span>视频数量</span>
+                      <strong>{{ package.send_plan.qq_selected_file_count }} 个</strong>
+                    </div>
+                    <div>
+                      <span>NAS 目录</span>
+                      <strong>{{ package.send_plan.qq_source_dirs | length }} 个</strong>
+                    </div>
+                  </div>
+                  <div class="send-plan-batches">
+                    {% for batch in package.send_plan.qq_file_batches %}
+                      <div class="send-plan-batch">
+                        <span>第 {{ batch.batch_index }} 批</span>
+                        <strong>{{ batch.start_file_index }}-{{ batch.end_file_index }} / {{ batch.file_count }} 个 / {{ batch.total_text }}</strong>
+                        <small>{{ batch.file_names | join('、') }}</small>
+                      </div>
+                    {% endfor %}
+                  </div>
+                {% else %}
+                  <div class="error-banner send-plan-error">
+                    <strong>分批预检失败。</strong>
+                    <span>{{ package.send_plan_error }}</span>
+                  </div>
+                {% endif %}
+              </section>
 
               {% if package.qq_only_one_video_confirmed %}
                 <div class="error-banner">
@@ -179,18 +281,18 @@
               {% if package.last_callback_error %}
                 <div class="warning-banner">
                   {% if package.can_retry_callback %}
-                    <strong>QQ 可能已经发送成功，但 Windows 回写失败。</strong>
-                    <span>目标 QQ 和视频数量都已确认，可以只重试回写，不会重复发送 QQ。</span>
+                    <strong>人工确认后 Windows 回写失败。</strong>
+                    <span>可以只重试回写，不会操作 QQ。</span>
                   {% else %}
                     <strong>这是一条旧版或不完整发送记录，不能直接重试回写。</strong>
-                    <span>请重新点击“自动发送这个客户资料包”，系统会先按资料包 QQ 号确认客户，避免误标完成。</span>
+                    <span>请重新准备 QQ 并由人工确认最终发送结果，避免误标完成。</span>
                   {% endif %}
                   <span class="mono">{{ package.last_callback_error }}</span>
                 </div>
               {% endif %}
               {% if package.qq_send_error and not package.last_callback_error %}
                 <div class="error-banner">
-                  <strong>QQ 自动发送失败，未回写 Windows。</strong>
+                  <strong>QQ 准备或人工发送失败。</strong>
                   <span class="mono">{{ package.qq_send_error }}</span>
                 </div>
               {% endif %}
@@ -200,23 +302,25 @@
                 <textarea id="message-{{ package.package_id }}" rows="4">{{ package.final_message_text or package.message_text }}</textarea>
               </div>
 
-              <div class="video-list">
-                <div class="video-list-title">今日全部视频</div>
+              <details class="video-list">
+                <summary>今日全部视频（{{ package.video_count }} 个）</summary>
                 {% if package.videos %}
-                  {% for video in package.videos %}
-                    <div class="video-row">
-                      <div class="video-index">{{ loop.index }}</div>
-                      <div class="video-content">
-                        <div class="video-title">{{ video.video_title or video.file_name or '未命名视频' }}</div>
-                        <div class="video-source">{{ video.video_library_source or '未提供来源批次' }}</div>
-                        <div class="mono video-path">{{ video.display_video_path or video.source_file_path or '-' }}</div>
+                  <div class="video-list-body">
+                    {% for video in package.videos %}
+                      <div class="video-row">
+                        <div class="video-index">{{ loop.index }}</div>
+                        <div class="video-content">
+                          <div class="video-title">{{ video.video_title or video.file_name or '未命名视频' }}</div>
+                          <div class="video-source">{{ video.video_library_source or '未提供来源批次' }}</div>
+                          <div class="mono video-path">{{ video.display_video_path or video.source_file_path or '-' }}</div>
+                        </div>
                       </div>
-                    </div>
-                  {% endfor %}
+                    {% endfor %}
+                  </div>
                 {% else %}
                   <div class="empty-inline">这个客户资料包里没有视频，请回 Windows 重新生成今日资料。</div>
                 {% endif %}
-              </div>
+              </details>
 
               <div class="actions">
                 <button type="button" onclick='copyQQ({{ package.package_id | tojson }})'>复制 QQ 号</button>
@@ -226,7 +330,10 @@
                 {% elif package.local_status == '已发送' %}
                   <button type="button" class="sent" disabled>已发送</button>
                 {% else %}
-                  <button type="button" class="success package-send-button" onclick='sendPackage({{ package.package_id | tojson }})'>自动发送这个客户资料包</button>
+                  <button type="button" class="success package-send-button" onclick='sendPackage({{ package.package_id | tojson }})'>自动发送</button>
+                  <button type="button" class="success package-prepare-button" onclick='preparePackage({{ package.package_id | tojson }})'>准备 QQ</button>
+                  <button type="button" class="success manual-result-button" onclick='confirmManualSuccess({{ package.package_id | tojson }})'>我已人工发送成功</button>
+                  <button type="button" class="danger manual-result-button" onclick='confirmManualFailure({{ package.package_id | tojson }})'>发送失败</button>
                 {% endif %}
               </div>
             </article>
@@ -393,9 +500,59 @@
         await copyText(text, `资料包 ${packageId} 的话术已复制到剪贴板。`);
       }
 
-      async function sendPackage(packageId) {
+      function selectPackageCard(packageId) {
+        const targetId = String(packageId);
+        document.querySelectorAll(".package-card").forEach((card) => {
+          const active = card.dataset.packageId === targetId;
+          card.classList.toggle("hidden-package", !active);
+          card.hidden = !active;
+        });
+        document.querySelectorAll(".customer-tab").forEach((button) => {
+          const active = button.dataset.targetPackage === targetId;
+          button.classList.toggle("active", active);
+          button.setAttribute("aria-selected", active ? "true" : "false");
+          button.setAttribute("tabindex", active ? "0" : "-1");
+        });
+      }
+
+      function setupCustomerTabs() {
+        const tabs = Array.from(document.querySelectorAll(".customer-tab"));
+        if (!tabs.length) {
+          return;
+        }
+
+        tabs.forEach((tab) => {
+          tab.addEventListener("click", () => {
+            selectPackageCard(tab.dataset.targetPackage);
+          });
+          tab.addEventListener("keydown", (event) => {
+            if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+              return;
+            }
+            event.preventDefault();
+            const currentIndex = tabs.indexOf(tab);
+            let nextIndex = currentIndex;
+            if (event.key === "ArrowLeft") {
+              nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+            } else if (event.key === "ArrowRight") {
+              nextIndex = (currentIndex + 1) % tabs.length;
+            } else if (event.key === "Home") {
+              nextIndex = 0;
+            } else if (event.key === "End") {
+              nextIndex = tabs.length - 1;
+            }
+            tabs[nextIndex].focus();
+            selectPackageCard(tabs[nextIndex].dataset.targetPackage);
+          });
+        });
+
+        const activeTab = tabs.find((tab) => tab.classList.contains("active")) || tabs[0];
+        selectPackageCard(activeTab.dataset.targetPackage);
+      }
+
+      async function preparePackage(packageId) {
         const qqText = document.getElementById(`qq-${packageId}`).innerText.trim();
-        const confirmed = window.confirm(`确认要全自动发送这个客户的完整资料包吗？\n\n系统会先在 QQ 搜索并确认客户 QQ：${qqText}\n确认目标客户后才会添加全部视频、点击 QQ 发送并发送话术；任一步失败都不会回写 Windows。`);
+        const confirmed = window.confirm(`准备这个客户的 QQ 发送窗口吗？\n\n系统会在 QQ 搜索并确认客户 QQ：${qqText}\n只会粘贴视频和话术，不会点击 QQ 最终发送按钮。`);
         if (!confirmed) {
           return;
         }
@@ -403,18 +560,45 @@
         const finalMessage = document.getElementById(`message-${packageId}`).value.trim();
         try {
           const encodedPackageId = encodeURIComponent(packageId);
-          const data = await requestJson(`/api/send-packages/${encodedPackageId}/send-qq`, {
+          const data = await requestJson(`/api/send-packages/${encodedPackageId}/prepare-qq`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              confirm: true,
-              note: "Mac 全自动发送成功",
               final_message_text: finalMessage,
             }),
           });
           alert(data.message);
           window.location.reload();
         } catch (error) {
+          alert(error.message);
+          window.location.reload();
+        }
+      }
+
+      async function sendPackage(packageId) {
+        const qqText = document.getElementById(`qq-${packageId}`).innerText.trim();
+        const confirmed = window.confirm(`确认要自动发送这个客户的完整资料包吗？\n\n系统会在 QQ 搜索并确认客户 QQ：${qqText}\n确认目标客户和全部视频后才会点击 QQ 发送并回写 Windows。`);
+        if (!confirmed) {
+          return;
+        }
+
+        const finalMessage = document.getElementById(`message-${packageId}`).value.trim();
+        try {
+          setPackageButtonsDisabled(true);
+          const encodedPackageId = encodeURIComponent(packageId);
+          const data = await requestJson(`/api/send-packages/${encodedPackageId}/send-qq`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              confirm: true,
+              note: "Mac 自动发送成功",
+              final_message_text: finalMessage,
+            }),
+          });
+          alert(data.message);
+          window.location.reload();
+        } catch (error) {
+          setPackageButtonsDisabled(false);
           alert(error.message);
           window.location.reload();
         }
@@ -430,6 +614,12 @@
         document.querySelectorAll(".package-send-button").forEach((button) => {
           button.disabled = disabled;
         });
+        document.querySelectorAll(".package-prepare-button").forEach((button) => {
+          button.disabled = disabled;
+        });
+        document.querySelectorAll(".manual-result-button").forEach((button) => {
+          button.disabled = disabled;
+        });
         const queueButton = document.getElementById("queue-send-button");
         if (queueButton) {
           queueButton.disabled = disabled;
@@ -441,10 +631,11 @@
         const packageIds = cards.map((card) => card.dataset.packageId);
         const totalVideos = cards.reduce((sum, card) => sum + Number(card.dataset.videoCount || 0), 0);
         if (!packageIds.length) {
-          alert("当前没有可队列发送的待发送资料包。");
+          alert("当前没有可发送的待发送资料包。");
           return;
         }
-        const confirmed = window.confirm(`确认要按页面顺序队列发送 ${packageIds.length} 个客户、共 ${totalVideos} 个视频吗？\n\n队列会遇到第一个失败客户立即停止，后续客户不会继续发送。`);
+
+        const confirmed = window.confirm(`确认要按页面顺序自动发送 ${packageIds.length} 个客户、共 ${totalVideos} 个视频吗？\n\n队列会遇到第一个失败客户立即停止，后续客户不会继续发送。`);
         if (!confirmed) {
           return;
         }
@@ -463,7 +654,7 @@
               confirm: true,
               package_ids: packageIds,
               final_message_text_by_package_id: finalMessageTextByPackageId,
-              note: "Mac 队列自动发送成功",
+              note: "Mac 全部发送成功",
             }),
           });
           pollPackageQueue(data.queue_id);
@@ -478,21 +669,66 @@
           const data = await requestJson(`/api/send-packages/queue/${encodeURIComponent(queueId)}`);
           const succeededCount = Array.isArray(data.succeeded) ? data.succeeded.length : 0;
           if (data.status === "running") {
-            setWindowsStatus(`队列发送中 ${succeededCount}/${data.total_packages}`, "status-待发送");
+            setWindowsStatus(`发送中 ${succeededCount}/${data.total_packages}`, "status-待发送");
             window.setTimeout(() => pollPackageQueue(queueId), 2500);
             return;
           }
           if (data.status === "completed") {
-            alert(`队列发送完成：${succeededCount}/${data.total_packages} 个客户已发送并回写。`);
+            alert(`全部发送完成：${succeededCount}/${data.total_packages} 个客户已发送并回写。`);
             window.location.reload();
             return;
           }
           const failed = data.failed || {};
-          alert(`队列已停止：资料包 ${failed.package_id || ""} 发送失败。\n${failed.error || "未知错误"}`);
+          alert(`发送已停止：资料包 ${failed.package_id || ""} 发送失败。\n${failed.error || "未知错误"}`);
           window.location.reload();
         } catch (error) {
           setPackageButtonsDisabled(false);
-          alert(`读取队列状态失败：${error.message}`);
+          alert(`读取发送队列状态失败：${error.message}`);
+        }
+      }
+
+      async function postManualResult(packageId, payload) {
+        const encodedPackageId = encodeURIComponent(packageId);
+        const data = await requestJson(`/api/send-packages/${encodedPackageId}/manual-result`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        alert(data.message);
+        window.location.reload();
+      }
+
+      async function confirmManualSuccess(packageId) {
+        const confirmed = window.confirm("确认你已经在 Mac QQ 里人工点击最终发送，并且客户资料包已发送成功吗？");
+        if (!confirmed) {
+          return;
+        }
+        try {
+          await postManualResult(packageId, {
+            status: "已发送",
+            note: "Mac 端人工确认发送成功",
+            final_message_text: document.getElementById(`message-${packageId}`).value.trim(),
+          });
+        } catch (error) {
+          alert(error.message);
+          window.location.reload();
+        }
+      }
+
+      async function confirmManualFailure(packageId) {
+        const reason = window.prompt("请输入发送失败原因，会回写 Windows：", "Mac 端人工确认发送失败");
+        if (reason === null) {
+          return;
+        }
+        try {
+          await postManualResult(packageId, {
+            status: "失败",
+            note: reason.trim() || "Mac 端人工确认发送失败",
+            error_message: reason.trim() || "Mac 端人工确认发送失败",
+          });
+        } catch (error) {
+          alert(error.message);
+          window.location.reload();
         }
       }
 
@@ -523,6 +759,7 @@
       document.getElementById("windows-base-url").addEventListener("input", (event) => {
         updateEndpointPreview(event.target.value);
       });
+      setupCustomerTabs();
     </script>
   </body>
 </html>
