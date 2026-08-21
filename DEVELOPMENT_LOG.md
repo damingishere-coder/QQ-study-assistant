@@ -1,5 +1,70 @@
 # 开发记录
 
+## 2026-05-24
+
+### 1.1 QQ 发送模块全流程整理
+
+- `app/config.py` / `tests/test_send_packages.py`：服务版本升为 `1.1`，健康检查契约同步更新。
+- `README.md` / `README_LOCAL_RUN.md` / `README_DOCKER.md` / `NEXT_STEPS.md`：当前版本统一命名为 `1.1 QQ 发送模块全流程`，保留 Docker 作为 Web/API 启动辅助，明确真实 QQ 自动化仍以 Mac 本地启动为准。
+- 清理本机运行缓存：删除 `inbox/videos/*` 视频文件，以及 `.DS_Store`、`__pycache__`、`.pytest_cache` 等无业务价值缓存；未删除 Docker 相关文件。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`59 passed`。
+
+## 2026-05-23
+
+### 龙猫云机场新版页面点击点更新
+
+- `app/qq_automation.py`：龙猫 VPN 开启/关闭点击点改为按当前“龙猫云机场”窗口位置计算，锁定新版页面底部蓝色“快速连接/断开连接”按钮中心附近，窗口移动后仍使用窗口内相对坐标点击。
+- VPN 状态识别补充新版按钮文案：“快速连接”识别为未连接，“断开连接”识别为已连接。
+- `tests/test_send_packages.py`：新增窗口相对点击点和新版按钮文案识别回归测试。
+
+### Docker 启动重试验证
+
+- 重新执行 `docker compose up -d --build`，仍停在拉取 Docker Hub 官方基础镜像 `python:3.12-slim` 的授权阶段。
+- 直接访问 `https://auth.docker.io/token` 仍 20 秒超时；本机没有缓存 `python:3.12-slim`，因此当前无法完成容器镜像构建。
+- `docker compose ps -a` 确认没有启动失败后残留的项目容器。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+docker compose config --quiet
+./.venv/bin/python -m pytest -q
+```
+
+结果：Compose 配置通过，`57 passed`。待 Docker Hub 网络恢复后重试 `docker compose up -d --build`。
+
+## 2026-05-21
+
+### Docker 一键启动支持
+
+- 新增 `Dockerfile`、`docker-compose.yml`、`.env.example`、`.dockerignore` 和 `README_DOCKER.md`，识别项目入口为 FastAPI `app.main:app`，Docker 默认以 `uvicorn` 监听 `8766`。
+- `app/config.py`：支持用环境变量覆盖应用根目录、inbox/静态模板路径、Windows 后台地址、Windows 配置文件位置和默认 QQ/NAS 配置，Docker 默认使用 `/app` 与挂载目录，本地默认路径保持不变。
+- `app/qq_automation.py`：macOS AppKit/Quartz/pyautogui 依赖改为运行时检查；Docker 容器可启动 Web/API 和健康检查，触发真实 QQ 自动化时返回明确错误，本地 macOS 自动化逻辑保持不变。
+- `README.md` / `README_LOCAL_RUN.md`：补充 Docker 启动入口和真实 QQ 自动化仍建议本地运行的边界。
+
+### 已验证
+
+```bash
+cd /Users/hyunl/QQStudyAssistantMac
+./.venv/bin/python -m pytest -q
+```
+
+结果：`57 passed`。
+
+```bash
+docker compose config --quiet
+```
+
+结果：Compose 配置通过。当前机器访问 `auth.docker.io/token` 超时，Docker 镜像构建停在拉取 `python:3.12-slim` 基础镜像授权阶段，待 Docker Hub 网络恢复后重试 `docker compose up -d --build`。
+
 ## 2026-05-16
 
 ### 1.0.0 正式版整理

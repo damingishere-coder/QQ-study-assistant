@@ -1,8 +1,8 @@
 # 本地运行说明
 
-更新日期：2026-05-16
+更新日期：2026-05-24
 
-当前版本：1.0.0
+当前版本：1.1 QQ 发送模块全流程
 
 ## 环境要求
 
@@ -36,6 +36,8 @@ uvicorn app.main:app --host 0.0.0.0 --port 8766
 http://127.0.0.1:8766/
 ```
 
+也可以使用 Docker Desktop 一键启动 Web/API 服务，详见 `README_DOCKER.md`。Docker 启动不会替代本地启动；真实 QQ 自动化联调仍建议使用本地方式。
+
 局域网 Windows 访问时，先查 Mac IP：
 
 ```bash
@@ -58,7 +60,7 @@ curl http://127.0.0.1:8766/api/health
 预期返回：
 
 ```json
-{"ok":true,"service":"mac_qq_sender","version":"1.0.0"}
+{"ok":true,"service":"mac_qq_sender","version":"1.1"}
 ```
 
 ## Windows 后台地址
@@ -115,7 +117,7 @@ source .venv/bin/activate
 python -m pytest -q
 ```
 
-2026-05-16 当前结果：`57 passed`。
+2026-05-24 当前结果：`59 passed`。
 
 ## QQ 自动发送前检查
 

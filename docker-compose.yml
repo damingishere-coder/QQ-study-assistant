@@ -1,0 +1,22 @@
+services:
+  app:
+    build:
+      context: .
+    ports:
+      - "${QQ_ASSISTANT_PORT:-8766}:8766"
+    environment:
+      QQ_ASSISTANT_APP_ROOT: /app
+      QQ_ASSISTANT_INBOX_DIR: /app/inbox
+      QQ_ASSISTANT_WINDOWS_CONFIG_FILE: /app/data/windows_config.json
+      QQ_ASSISTANT_TEMPLATES_DIR: /app/app/templates
+      QQ_ASSISTANT_STATIC_DIR: /app/app/static
+      QQ_ASSISTANT_WINDOWS_BASE_URL: ${QQ_ASSISTANT_WINDOWS_BASE_URL:-http://192.168.1.25:8765}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      HUAWEI_API_KEY: ${HUAWEI_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    volumes:
+      - ./inbox:/app/inbox
+      - ./data:/app/data
+      - ./output:/app/output
+      - ./logs:/app/logs
+    restart: unless-stopped

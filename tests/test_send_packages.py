@@ -68,7 +68,7 @@ class SendPackageApiTests(unittest.TestCase):
 
         self.assertEqual(
             result,
-            {"ok": True, "service": "mac_qq_sender", "version": "1.0.0"},
+            {"ok": True, "service": "mac_qq_sender", "version": "1.1"},
         )
 
     def test_package_send_plan_splits_by_original_order_and_size_limit(self) -> None:
@@ -1703,8 +1703,35 @@ class QQAutomationTests(unittest.TestCase):
         import app.qq_automation as qq_automation
 
         self.assertEqual(qq_automation._longmao_vpn_state_from_text("龙猫云机场\n已连接\n日本 09"), "connected")
+        self.assertEqual(qq_automation._longmao_vpn_state_from_text("龙猫云机场\n断开连接\n日本 06"), "connected")
         self.assertEqual(qq_automation._longmao_vpn_state_from_text("龙猫云机场\n未连接"), "disconnected")
+        self.assertEqual(qq_automation._longmao_vpn_state_from_text("龙猫云机场\n快速连接\n日本 06"), "disconnected")
         self.assertEqual(qq_automation._longmao_vpn_state_from_text("龙猫云机场"), "unknown")
+
+    def test_longmao_power_button_click_point_tracks_window_position(self) -> None:
+        import app.qq_automation as qq_automation
+
+        window = {"x": 184, "y": 0, "width": 1292, "height": 1176}
+
+        click_point = qq_automation._longmao_power_button_click_point(window)
+
+        self.assertEqual(click_point, {"x": 900, "y": 1090})
+
+    def test_click_longmao_power_button_uses_current_window_relative_point(self) -> None:
+        import app.qq_automation as qq_automation
+
+        clicked: list[tuple[int, int]] = []
+        window = {"x": 20, "y": 30, "width": 1000, "height": 800}
+
+        with (
+            patch.object(qq_automation, "_activate_longmao_vpn"),
+            patch.object(qq_automation, "_longmao_window_bounds", return_value=window),
+            patch.object(qq_automation.pyautogui, "click", side_effect=lambda x, y: clicked.append((x, y))),
+            patch.object(qq_automation.time, "sleep"),
+        ):
+            qq_automation._click_longmao_power_button()
+
+        self.assertEqual(clicked, [(574, 744)])
 
     def test_target_confirmation_requires_real_confirmed_qq_text(self) -> None:
         import app.qq_automation as qq_automation

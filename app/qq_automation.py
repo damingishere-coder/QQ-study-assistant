@@ -3,14 +3,41 @@ import time
 import unicodedata
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
-import objc
-import AppKit
-import pyautogui
-import pyperclip
-import Quartz
+
+class QQAutomationError(RuntimeError):
+    def __init__(self, message: str, **details: Any):
+        super().__init__(message)
+        self.details = details
+
+
+try:
+    import objc
+    import AppKit
+    import pyautogui
+    import pyperclip
+    import Quartz
+
+    MACOS_AUTOMATION_IMPORT_ERROR: Exception | None = None
+except Exception as exc:
+    objc = None
+    AppKit = None
+    Quartz = None
+    MACOS_AUTOMATION_IMPORT_ERROR = exc
+
+    def _missing_macos_dependency(*_args: Any, **_kwargs: Any) -> None:
+        raise QQAutomationError(_macos_automation_unavailable_message())
+
+    pyautogui = SimpleNamespace(
+        hotkey=_missing_macos_dependency,
+        click=_missing_macos_dependency,
+        press=_missing_macos_dependency,
+        doubleClick=_missing_macos_dependency,
+    )
+    pyperclip = SimpleNamespace(copy=_missing_macos_dependency)
 
 from .config import (
     DEFAULT_NAS_MOUNT_NAME,
@@ -22,10 +49,22 @@ from .config import (
 )
 
 
-class QQAutomationError(RuntimeError):
-    def __init__(self, message: str, **details: Any):
-        super().__init__(message)
-        self.details = details
+def _macos_automation_unavailable_message() -> str:
+    if MACOS_AUTOMATION_IMPORT_ERROR is None:
+        return ""
+    return (
+        "当前运行环境缺少 macOS QQ 自动化依赖，无法真实操作 QQ。"
+        "Docker 容器可用于启动 Web/API、健康检查和查看资料包；真实 QQ 发送请使用 Mac 本地启动方式。"
+    )
+
+
+def _require_macos_automation() -> None:
+    if MACOS_AUTOMATION_IMPORT_ERROR is None:
+        return
+    raise QQAutomationError(
+        _macos_automation_unavailable_message(),
+        missing_dependency=str(MACOS_AUTOMATION_IMPORT_ERROR),
+    )
 
 
 LONGMAO_VPN_APP_NAME = "龙猫云机场"
@@ -38,6 +77,8 @@ LONGMAO_VPN_PROCESS_MARKERS = (
 QQ_SEARCH_RESULT_CLICK_Y_OFFSET = 32
 QQ_SEARCH_RESULT_MIN_Y_FROM_WINDOW_TOP = 100
 QQ_SEARCH_RESULT_CARD_CLICK_X_FROM_WINDOW_LEFT = 135
+LONGMAO_POWER_BUTTON_X_RATIO = 0.554
+LONGMAO_POWER_BUTTON_Y_FROM_WINDOW_BOTTOM = 86
 QQ_FILE_SEND_ERROR_MARKERS = ("闪送", "发送异常", "发送失败", "重新发送")
 QQ_FILE_SEND_FLASH_MARKERS = ("闪传", "闪传发送", "文件总大小超过", "转为闪传", "闪送")
 QQ_FILE_BATCH_MAX_BYTES = 1_900_000_000
@@ -102,6 +143,7 @@ def ensure_video_exists(video_path: Path) -> None:
 
 
 def activate_qq() -> None:
+    _require_macos_automation()
     subprocess.run(["open", "-a", "QQ"], check=True)
     time.sleep(1.2)
 
@@ -460,6 +502,7 @@ def longmao_vpn_disabled_for_qq_send(package_id: str):
 
 @contextmanager
 def _longmao_vpn_disabled_for_qq_send(package_id: str):
+    _require_macos_automation()
     vpn_state_before = _longmao_vpn_connection_state()
     if vpn_state_before == "connected":
         _write_qq_send_log(package_id, "vpn_disconnect_start", vpn_app=LONGMAO_VPN_APP_NAME)
@@ -510,9 +553,21 @@ def _longmao_vpn_connection_state() -> str:
 
 def _longmao_vpn_state_from_text(visible_text: str) -> str:
     normalized = _normalize_compare_text(visible_text)
-    if "未连接" in visible_text or "已断开" in visible_text or "weilianjie" in normalized:
+    if (
+        "未连接" in visible_text
+        or "已断开" in visible_text
+        or "快速连接" in visible_text
+        or "weilianjie" in normalized
+        or "kuaisulianjie" in normalized
+    ):
         return "disconnected"
-    if "已连接" in visible_text or "连接中" in visible_text or "yilianjie" in normalized:
+    if (
+        "已连接" in visible_text
+        or "连接中" in visible_text
+        or "断开连接" in visible_text
+        or "yilianjie" in normalized
+        or "duankailianjie" in normalized
+    ):
         return "connected"
     return "unknown"
 
@@ -535,6 +590,7 @@ def _activate_longmao_vpn() -> None:
 
 
 def _longmao_window_bounds() -> dict[str, int] | None:
+    _require_macos_automation()
     windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
     candidates: list[dict[str, int]] = []
     for window in windows:
@@ -587,8 +643,16 @@ def _click_longmao_power_button() -> None:
     window = _longmao_window_bounds()
     if window is None:
         raise QQAutomationError(f"无法定位 {LONGMAO_VPN_APP_NAME} 窗口，不能切换 VPN 状态")
-    pyautogui.click(window["x"] + window["width"] / 2, window["y"] + window["height"] * 0.46)
+    click_point = _longmao_power_button_click_point(window)
+    pyautogui.click(click_point["x"], click_point["y"])
     time.sleep(0.8)
+
+
+def _longmao_power_button_click_point(window: dict[str, int]) -> dict[str, int]:
+    return {
+        "x": int(round(window["x"] + window["width"] * LONGMAO_POWER_BUTTON_X_RATIO)),
+        "y": int(round(window["y"] + window["height"] - LONGMAO_POWER_BUTTON_Y_FROM_WINDOW_BOTTOM)),
+    }
 
 
 def _wait_for_longmao_vpn_state(desired_states: set[str], *, timeout_seconds: float) -> str:
@@ -1938,6 +2002,7 @@ def _write_single_file_url_to_pasteboard(video_path: Path) -> list[str]:
 
 
 def _write_file_urls_to_pasteboard(video_paths: list[Path]) -> list[str]:
+    _require_macos_automation()
     pasteboard = _general_pasteboard()
     file_urls = [_file_url_for_path(video_path) for video_path in video_paths]
     pasteboard.clearContents()
@@ -1951,14 +2016,17 @@ def _write_file_urls_to_pasteboard(video_paths: list[Path]) -> list[str]:
 
 
 def _general_pasteboard():
+    _require_macos_automation()
     return AppKit.NSPasteboard.generalPasteboard()
 
 
 def _file_url_for_path(video_path: Path):
+    _require_macos_automation()
     return AppKit.NSURL.fileURLWithPath_(str(video_path))
 
 
 def _read_file_url_paths_from_pasteboard(pasteboard) -> list[str]:
+    _require_macos_automation()
     urls = pasteboard.readObjectsForClasses_options_([AppKit.NSURL], {}) or []
     paths: list[str] = []
     for url in urls:
@@ -2438,6 +2506,7 @@ end tell
 
 
 def _qq_main_window_bounds() -> dict[str, int] | None:
+    _require_macos_automation()
     windows = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
     candidates: list[dict[str, int]] = []
     for window in windows:
@@ -2623,6 +2692,7 @@ def _read_screen_text(region: dict[str, int] | None = None) -> str:
 
 
 def _read_screen_text_items(region: dict[str, int] | None = None) -> list[dict[str, Any]]:
+    _require_macos_automation()
     objc.loadBundle("Vision", globals(), bundle_path="/System/Library/Frameworks/Vision.framework")
     rect = Quartz.CGRectInfinite
     region_x = 0

@@ -1,8 +1,8 @@
 # QQ 学习资料发送助手 - Mac 发送服务
 
-更新日期：2026-05-16
+更新日期：2026-05-24
 
-当前版本：1.0.0
+当前版本：1.1 QQ 发送模块全流程
 
 ## 项目定位
 
@@ -13,7 +13,7 @@
 ## 当前功能状态
 
 - Mac 本地服务监听 `8766`，提供健康检查、网页操作台和 JSON API。
-- 1.0.0 正式版主流程为“今日客户资料包”：支持单客户自动发送、页面“全部发送”队列、准备 QQ 后人工确认和安全回写重试。
+- 1.1 主流程为“QQ 发送模块全流程”：支持今日客户资料包、单客户自动发送、页面“全部发送”队列、准备 QQ 后人工确认、安全回写重试、龙猫云机场新版窗口点击点和 Docker Web/API 启动辅助。
 - 可配置 Windows 后台地址，默认指向 `http://192.168.1.25:8765`。
 - 支持从 Windows 拉取“今日客户资料包”，按客户展示待发送卡片。
 - 支持新版资料包准备接口 `POST /api/qq/prepare-package`，以及旧版单任务上传接口 `POST /api/tasks`。
@@ -44,6 +44,9 @@ tests/
   test_send_packages.py  资料包、回写保护、QQ 自动化顺序等测试
 requirements.txt         Python 依赖
 README_LOCAL_RUN.md      本地安装、启动、测试说明
+README_DOCKER.md         Docker 一键启动说明
+Dockerfile               Docker 运行镜像定义
+docker-compose.yml       Docker Compose 启动配置
 DEVELOPMENT_LOG.md       开发进展记录
 NEXT_STEPS.md            后续计划
 AGENTS.md                Codex 接手说明
@@ -86,15 +89,31 @@ uvicorn app.main:app --host 0.0.0.0 --port 8766
 http://127.0.0.1:8766/
 ```
 
+## Docker 启动
+
+Docker Desktop 启动后，可在项目根目录执行：
+
+```bash
+docker compose up -d --build
+```
+
+访问：
+
+```text
+http://127.0.0.1:8766/
+```
+
+详见 `README_DOCKER.md`。Docker 方式用于 Web/API 启动和运行环境管理；真实 Mac QQ 自动化仍依赖宿主机 QQ、macOS 权限和本地启动方式。
+
 ## 当前验证
 
-2026-05-16 已运行：
+2026-05-24 已运行：
 
 ```bash
 ./.venv/bin/python -m pytest -q
 ```
 
-结果：`57 passed`。
+结果：`59 passed`。
 
 ## 1.0 发布范围
 
@@ -102,6 +121,14 @@ http://127.0.0.1:8766/
 - NAS 视频按 1.9GB 安全线分批写入 macOS 文件 URL 剪贴板，批次发送异常会停止后续话术和 Windows 回写。
 - 目标 QQ 与视频数量完整确认后才允许回写 Windows；回写失败可在安全记录完整时只重试回写。
 - 龙猫 VPN 在单客户自动发送时按客户临时断开/恢复；“全部发送”队列只在整轮开始和结束各切换一次。
+
+## 1.1 发布范围
+
+- 以 Mac 页面“今日客户资料包”为当前主入口，覆盖刷新资料包、客户切换、发送前分批预检、单客户自动发送、“全部发送”队列、人工确认和回写失败安全重试。
+- QQ 发送模块按 1.9GB 安全线把 NAS 视频分批写入 macOS 文件 URL 剪贴板，逐批确认 QQ 文件数量，全部视频确认完成后再发送话术和回写 Windows。
+- 龙猫云机场新版页面使用窗口相对坐标点击“快速连接/断开连接”，并识别新版按钮文案，降低窗口移动后点错风险。
+- Docker 文件保留为 Web/API 启动和资料包查看辅助；真实 QQ 自动化仍以 Mac 本地启动方式为准。
+- 本机运行缓存已清理：`inbox/videos/*` 不属于版本内容，后续由 Windows/NAS 流程重新生成或引用。
 
 ## 重要安全边界
 
