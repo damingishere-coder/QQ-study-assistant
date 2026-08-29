@@ -18,11 +18,6 @@ jobs:
     name: Python tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      QQ_ASSISTANT_APP_ROOT: ${{ runner.temp }}/qq-assistant-ci
-      QQ_ASSISTANT_WINDOWS_BASE_URL: http://127.0.0.1:9
-      QQ_ASSISTANT_TEMPLATES_DIR: ${{ github.workspace }}/app/templates
-      QQ_ASSISTANT_STATIC_DIR: ${{ github.workspace }}/app/static
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -40,7 +35,17 @@ jobs:
         run: python -m pip check
 
       - name: Compile Python sources
+        env:
+          QQ_ASSISTANT_APP_ROOT: ${{ runner.temp }}/qq-assistant-ci
+          QQ_ASSISTANT_WINDOWS_BASE_URL: http://127.0.0.1:9
+          QQ_ASSISTANT_TEMPLATES_DIR: ${{ github.workspace }}/app/templates
+          QQ_ASSISTANT_STATIC_DIR: ${{ github.workspace }}/app/static
         run: python -m compileall -q app tests
 
       - name: Run tests
+        env:
+          QQ_ASSISTANT_APP_ROOT: ${{ runner.temp }}/qq-assistant-ci
+          QQ_ASSISTANT_WINDOWS_BASE_URL: http://127.0.0.1:9
+          QQ_ASSISTANT_TEMPLATES_DIR: ${{ github.workspace }}/app/templates
+          QQ_ASSISTANT_STATIC_DIR: ${{ github.workspace }}/app/static
         run: python -m pytest tests -q
